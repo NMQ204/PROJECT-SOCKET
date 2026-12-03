@@ -1,20 +1,22 @@
 """
 discovery.py - NGUOI A
 ======================
-2 thread UDP: broadcaster (gui HELLO moi 3 giay) va listener (nhan HELLO/BYE, cap nhat state.peers).
-Them 1 viec dinh ky: xoa peer khong nghe thay qua 10 giay (co the lam ngay trong vong lap broadcaster).
+2 thread UDP: broadcaster (gui HELLO moi 3 giay) va listener (nhan HELLO/BYE,
+cap nhat state.peers). Peer khong nghe thay qua PEER_TIMEOUT giay bi xoa.
 
-Goi y (xem udp_broadcast_demo.py cua thay):
-  - SO_REUSEADDR (+ SO_REUSEPORT neu co) TRUOC bind, SO_BROADCAST, bind(("", UDP_PORT))
-  - Bo qua goi cua chinh minh bang cap (name, tcp_port), KHONG chi bang ten
-    (tren 1 may, cac instance co cung IP).
-  - IP cua peer lay tu `addr` cua recvfrom, khong tin IP trong goi.
-  - Moi lan doc/ghi state.peers phai giu state.lock.
-  - Goi on_online / on_offline NGOAI lock de tranh treo.
+Quy uoc:
+  - 1 socket UDP duy nhat cho ca send va recv; bind 1 lan trong start().
+  - Socket options phai set TRUOC bind: SO_REUSEADDR, SO_REUSEPORT (neu co),
+    SO_BROADCAST. Bind vao ("", protocol.UDP_PORT).
+  - Bo qua broadcast cua chinh minh bang cap (name, tcp_port), KHONG chi bang ten.
+  - IP cua peer lay tu addr cua recvfrom, khong tin IP trong goi.
+  - Moi lan doc/ghi state.peers phai giu state.lock; notify online/offline
+    duoc goi NGOAI lock de tranh treo.
 """
 import socket
 import threading
 import time
+from dataclasses import replace
 
 import protocol
 import state
@@ -22,45 +24,343 @@ import ui
 
 _bcast_addr = "255.255.255.255"
 _sock = None
+_threads = []
+_started = False
 
+_lifecycle_lock = threading.Lock()
+_send_lock = threading.Lock()
+_stop_event = threading.Event()
+_wake_event = threading.Event()
+
+_RECV_SIZE = 2048
+_RECV_TIMEOUT = 1.0
+_JOIN_TIMEOUT = 2.0
+
+
+# --- public API ------------------------------------------------------------
 
 def start(bcast_addr: str = "255.255.255.255") -> None:
     """Tao socket UDP va chay 2 thread daemon. Doc state.my_name / my_tcp_port / my_status."""
-    global _bcast_addr, _sock
-    _bcast_addr = bcast_addr
-    # TODO(A): tao _sock, start thread _broadcaster va _listener (daemon=True)
-    ui.info(f"Broadcasting presence on UDP port {protocol.UDP_PORT}  (TODO: discovery chua lam)")
+    global _bcast_addr, _sock, _threads, _started
+    global _stop_event, _wake_event
+
+    with _lifecycle_lock:
+        if _started:
+            ui.info("Discovery is already running")
+            return
+
+        with state.lock:
+            name = state.my_name
+            tcp_port = state.my_tcp_port
+            status = state.my_status
+
+        # Validate identity truoc khi tao thread: mot ten/port sai khong duoc
+        # lam broadcaster crash roi im lang khong ro ly do.
+        try:
+            protocol.make_hello(name, tcp_port, status)
+        except (TypeError, ValueError) as exc:
+            ui.error(f"Cannot start discovery: {exc}")
+            return
+
+        try:
+            sock = _open_socket()
+        except (OSError, OverflowError) as exc:
+            ui.error(f"Cannot open UDP port {protocol.UDP_PORT}: {exc}")
+            return
+
+        _bcast_addr = bcast_addr
+        _sock = sock
+        _stop_event = threading.Event()
+        _wake_event = threading.Event()
+        _threads = [
+            threading.Thread(
+                target=_broadcaster,
+                args=(sock, bcast_addr, _stop_event, _wake_event),
+                name="lanchat-udp-broadcaster",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_listener,
+                args=(sock, _stop_event),
+                name="lanchat-udp-listener",
+                daemon=True,
+            ),
+        ]
+        _started = True
+        for thread in _threads:
+            thread.start()
+
+        ui.info(f"Broadcasting presence on UDP port {protocol.UDP_PORT}")
 
 
 def stop() -> None:
-    """Gui BYE 1 lan khi /quit."""
-    # TODO(A)
-    pass
+    """Gui BYE 1 lan khi /quit, dong socket va dung 2 thread."""
+    global _sock, _threads, _started
+
+    with _lifecycle_lock:
+        if not _started:
+            return
+
+        sock = _sock
+        threads = _threads
+        stop_event = _stop_event
+        wake_event = _wake_event
+        bcast_addr = _bcast_addr
+
+        _started = False
+        _sock = None
+        _threads = []
+        stop_event.set()
+        wake_event.set()
+
+        if sock is not None:
+            _send_bye(sock, bcast_addr)
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    current = threading.current_thread()
+    for thread in threads:
+        if thread is not current:
+            thread.join(timeout=_JOIN_TIMEOUT)
 
 
-def set_status(status: str) -> None:
-    """Doi trang thai; lan broadcast ke tiep se mang trang thai moi."""
+def set_status(status: str) -> bool:
+    """Doi trang thai; broadcast ngay o vong lap ke tiep.
+
+    Tra ve False neu status khong hop le.
+    """
+    if status not in protocol.VALID_STATUSES:
+        return False
+
     with state.lock:
         state.my_status = status
-    # TODO(A): (tuy chon) broadcast ngay 1 lan de nguoi khac thay lien
+    _wake_event.set()
+    return True
+
+
+def get_status() -> str:
+    """Trang thai hien tai cua minh (online/away)."""
+    with state.lock:
+        return state.my_status
 
 
 def get_peers() -> list:
-    """Danh sach peer (state.Peer) sap theo ten. So thu tu trong /list = vi tri +1 trong list nay."""
+    """Snapshot danh sach peer sap theo ten.
+
+    Tra ve ban sao state.Peer de code goi khong doc phai object dang duoc
+    listener cap nhat dong thoi. So thu tu trong /list = vi tri + 1.
+    """
     with state.lock:
-        return sorted(state.peers.values(), key=lambda p: p.name.lower())
+        peers = [replace(peer) for peer in state.peers.values()]
+    peers.sort(key=lambda peer: peer.name.lower())
+    return peers
 
 
 def find_peer(name_or_number: str):
     """'/chat Minh' hoac '/chat 2' -> state.Peer, hoac None neu khong co."""
+    if not isinstance(name_or_number, str):
+        return None
+
+    query = name_or_number.strip()
+    if not query:
+        return None
+
     peers = get_peers()
-    if name_or_number.isdigit():
-        i = int(name_or_number) - 1
-        return peers[i] if 0 <= i < len(peers) else None
-    for p in peers:
-        if p.name.lower() == name_or_number.lower():
-            return p
+
+    if query.isascii() and query.isdigit():
+        try:
+            index = int(query)
+        except ValueError:
+            return None
+        if 1 <= index <= len(peers):
+            return peers[index - 1]
+        return None
+
+    needle = query.lower()
+    for peer in peers:
+        if peer.name.lower() == needle:
+            return peer
     return None
+
+
+# --- socket / thread helpers ----------------------------------------------
+
+def _open_socket():
+    """Tao UDP socket da bind vao cong discovery. Caller chi can bat OSError."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except (AttributeError, OSError):
+                pass
+
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind(("", protocol.UDP_PORT))
+        sock.settimeout(_RECV_TIMEOUT)
+        return sock
+    except BaseException:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def _broadcaster(sock, bcast_addr, stop_event, wake_event) -> None:
+    """Gui HELLO ngay lap tuc, sau do moi BROADCAST_INTERVAL giay."""
+    next_send = 0.0
+    send_error_reported = False
+
+    while not stop_event.is_set():
+        now = time.monotonic()
+        if wake_event.is_set() or now >= next_send:
+            wake_event.clear()
+            try:
+                _send_hello(sock, bcast_addr, stop_event)
+            except (OSError, TypeError, ValueError) as exc:
+                if not stop_event.is_set() and not send_error_reported:
+                    ui.error(f"UDP broadcast failed: {exc}")
+                    send_error_reported = True
+            else:
+                send_error_reported = False
+
+            if stop_event.is_set():
+                break
+            next_send = time.monotonic() + protocol.BROADCAST_INTERVAL
+            continue
+
+        wait_time = max(0.0, next_send - time.monotonic())
+        wake_event.wait(wait_time)
+
+
+def _listener(sock, stop_event) -> None:
+    """Nhan datagram, cap nhat peer list, va don peer qua han moi ~1 giay."""
+    while not stop_event.is_set():
+        try:
+            data, addr = sock.recvfrom(_RECV_SIZE)
+        except socket.timeout:
+            _notify_expired()
+            continue
+        except OSError as exc:
+            # Socket bi dong boi stop() (im lang) hoac loi mang khong the phuc hoi.
+            if not stop_event.is_set():
+                ui.error(f"UDP listener stopped: {exc}")
+            break
+
+        _handle_datagram(data, addr)
+        _notify_expired()
+
+
+def _send_hello(sock, bcast_addr, stop_event) -> None:
+    with _send_lock:
+        if stop_event.is_set():
+            return
+        with state.lock:
+            name = state.my_name
+            tcp_port = state.my_tcp_port
+            status = state.my_status
+        packet = protocol.make_hello(name, tcp_port, status)
+        sock.sendto(packet, (bcast_addr, protocol.UDP_PORT))
+
+
+def _send_bye(sock, bcast_addr) -> None:
+    with _send_lock:
+        with state.lock:
+            name = state.my_name
+            tcp_port = state.my_tcp_port
+        try:
+            packet = protocol.make_bye(name, tcp_port)
+            sock.sendto(packet, (bcast_addr, protocol.UDP_PORT))
+        except (OSError, TypeError, ValueError) as exc:
+            ui.error(f"Could not send discovery BYE: {exc}")
+
+
+# --- peer list helpers -----------------------------------------------------
+
+def _handle_datagram(data, addr) -> None:
+    parts = protocol.parse_udp(data)
+    if parts is None:
+        return
+
+    now = time.time()
+
+    if parts[0] == "HELLO":
+        name, port_text, status = parts[1], parts[2], parts[3]
+        tcp_port = int(port_text)
+
+        with state.lock:
+            if name == state.my_name and tcp_port == state.my_tcp_port:
+                return
+
+        peer, is_new = _upsert_peer(name, addr[0], tcp_port, status, now)
+        if is_new:
+            _on_online(peer)
+        return
+
+    if parts[0] == "BYE":
+        name, port_text = parts[1], parts[2]
+        peer = _remove_peer(name, int(port_text))
+        if peer is not None:
+            _on_offline(peer)
+
+
+def _upsert_peer(name, ip, tcp_port, status, now):
+    """Them/cap nhat peer. Tra ve (ban_sao_peer, is_new)."""
+    with state.lock:
+        peer = state.peers.get(name)
+        if peer is None:
+            peer = state.Peer(
+                name=name,
+                ip=ip,
+                tcp_port=tcp_port,
+                status=status,
+                last_seen=now,
+            )
+            state.peers[name] = peer
+            return replace(peer), True
+
+        peer.ip = ip
+        peer.tcp_port = tcp_port
+        peer.status = status
+        peer.last_seen = now
+        return replace(peer), False
+
+
+def _remove_peer(name, tcp_port):
+    """Xoa peer neu dung ca ten va tcp_port. Tra ve ban sao hoac None."""
+    with state.lock:
+        peer = state.peers.get(name)
+        if peer is None or peer.tcp_port != tcp_port:
+            return None
+        del state.peers[name]
+        return replace(peer)
+
+
+def _expire_peers(now=None) -> list:
+    """Xoa peer im lang >= PEER_TIMEOUT giay, tra ve danh sach ban sao da xoa."""
+    if now is None:
+        now = time.time()
+
+    with state.lock:
+        expired = [
+            replace(peer)
+            for peer in state.peers.values()
+            if now - peer.last_seen >= protocol.PEER_TIMEOUT
+        ]
+        for peer in expired:
+            state.peers.pop(peer.name, None)
+
+    return expired
+
+
+def _notify_expired() -> None:
+    for peer in _expire_peers():
+        _on_offline(peer)
 
 
 def _on_online(peer) -> None:
@@ -69,13 +369,3 @@ def _on_online(peer) -> None:
 
 def _on_offline(peer) -> None:
     ui.info(f"{peer.name} went offline")
-
-
-def _broadcaster() -> None:
-    # TODO(A): while state.running: sendto(make_hello(...)), xoa peer qua han, sleep 3
-    pass
-
-
-def _listener() -> None:
-    # TODO(A): while state.running: recvfrom -> parse_udp -> them/cap nhat/xoa peer
-    pass
