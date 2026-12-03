@@ -1,77 +1,138 @@
-# AGENTS.md — PROJECT-SOCKET (Part A: Core Networking)
+# AGENTS.md — PROJECT-SOCKET
 
-## 1. Role & Scope Boundaries
-You are implementing **Part A (Core Networking)** for a CLI Peer-to-Peer LAN Chat & File Sharing application in Python 3.
-- **Files owned by Part A (You MAY create/edit):**
-  - `protocol.py` — Application-layer wire protocol, framing, and safe socket stream readers.
-  - `discovery.py` — UDP broadcast presence, peer list management, timeouts, and status updates.
-  - `filetransfer.py` — Multi-threaded TCP file sending (with progress) and receiving (with cleanup on error).
-  - Temporary test scripts prefixed with `test_` or `demo_part_a.py`.
-- **Files owned by Part B (DO NOT create or modify):**
-  - `ui.py`, `state.py`, `chat.py`, `lanchat.py`
-- **Dependencies:** Use ONLY Python standard library (`socket`, `threading`, `os`, `time`, `typing`) for Part A modules.
+Peer-to-peer LAN chat and file-sharing CLI written in Python 3.
 
----
+## 1. Roles and file ownership
 
-## 2. Wire Protocol Specification (STRICT)
+**Part A — core networking**
+- `protocol.py` — wire protocol, TCP framing, safe stream readers.
+- `discovery.py` — UDP presence broadcast, peer table, timeouts, status.
+- `filetransfer.py` — dedicated-connection file send/receive with progress and cleanup.
+- Tests: `test_protocol.py`, `test_discovery.py`, `test_filetransfer.py`.
 
-### 2.1 UDP Presence Broadcast (Default Port: `9999`)
-- **Format (UTF-8 datagram):** `HELLO|<name>|<tcp_port>|<status>`
-  - Example: `HELLO|Quan|5000|online`
-  - `<status>` must be `"online"` or `"away"`.
-- **Rules:**
-  - Broadcast interval: every `3.0` seconds.
-  - Peer timeout: remove peer if no packet received for `10.0` seconds.
-  - Socket options (MUST be set BEFORE `bind()`): `SO_REUSEADDR = 1`, `SO_REUSEPORT = 1` (wrap in `try/except AttributeError, OSError`), and `SO_BROADCAST = 1`. Bind to `("", udp_port)`.
-  - Support configurable broadcast IP (`bcast_ip`, default `"255.255.255.255"`, supports `"127.255.255.255"` for single-machine/Codespaces testing).
-  - Ignore self-broadcasts by checking `(name == self.name and tcp_port == self.tcp_port)`.
-  - Uniquely key peers by `name` (or `(name, tcp_port)`) rather than IP alone, so multiple instances on `127.0.0.1` coexist properly.
-  - Silently ignore malformed/corrupted UDP datagrams without crashing.
+**Part B — application layer**
+- `ui.py`, `state.py`, `chat.py`, `lanchat.py`.
 
-### 2.2 TCP Stream Framing
-TCP is a raw byte stream with no message boundaries. Never assume one `recv()` equals one message, and never `.decode()` raw file bytes.
-- **Message frame:** `MSG|<length>|<utf-8 text>`
-  - `<length>` is the byte length of `<utf-8 text>` (`len(text.encode("utf-8"))`).
-- **File frame (sent over a dedicated TCP connection per transfer):** `FILE|<filename>|<size_in_bytes>|<raw file bytes>`
-  - `<filename>` is base filename only (`os.path.basename(filepath)`).
-  - `<size_in_bytes>` is exact integer byte size of the file.
-- **Disconnect frame:** `BYE|`
-- **Header Parsing Rule:** Read 1 byte at a time until `|` to extract tokens (`MSG`, `FILE`, `BYE` and their ASCII metadata fields), then switch to exact byte-length reading (`recv_exact` or chunked streaming) for the payload.
+Do not modify Part B files without coordinating with their owner. Part A modules
+must use only the Python standard library.
 
----
+## 2. Rules for network code
 
-## 3. Public Interface Contract (For Integration with Part B)
+- All output from network threads goes through `ui.show()`, `ui.info()`,
+  `ui.error()`, or `ui.progress()`. Never call `print()` from a network thread.
+- Read and write `state.peers`, `state.chats`, and `state.current_partner`
+  inside `with state.lock:`.
+- Call `ui` notifications **outside** `state.lock` to avoid holding the lock
+  while another thread prints.
+- The canonical wire format is documented at the top of `protocol.py`.
+  If this file and `protocol.py` disagree, `protocol.py` wins.
 
-All UI notifications from Part A MUST go through an injected callback `on_notify: Callable[[str], None] = print` so Part B can safely render messages above the user's input line without breaking terminal redraws.
+## 3. Wire protocol
+
+### 3.1 UDP presence (port 9999)
+
+Datagrams are UTF-8, with no trailing newline:
+
+```text
+HELLO|<name>|<tcp_port>|<status>
+BYE|<name>|<tcp_port>
+```
+
+- `status` is `online` or `away`.
+- `HELLO` is broadcast every `3.0` seconds.
+- A peer is removed after `10.0` seconds without a `HELLO`.
+- `BYE` is sent once when a node exits.
+- Set `SO_REUSEADDR`, `SO_REUSEPORT` (best effort), and `SO_BROADCAST` before
+  `bind(("", 9999))`.
+- The broadcast address is configurable; use `127.255.255.255` for
+  single-machine/Codespaces testing.
+- Ignore your own broadcast by the exact `(name, tcp_port)` pair.
+- Key peers by name, and take the peer IP from `recvfrom()` rather than from
+  the datagram body.
+- Silently ignore malformed datagrams.
+
+### 3.2 TCP framing
+
+Every frame is a header line ending in `\n`, followed by exactly `<len>` payload
+bytes. The receiver tolerates `\r\n`, but the sender uses `\n`.
+
+```text
+HI|<name>|<tcp_port>|<kind>\n       first frame on EVERY connection; kind = chat | file
+MSG|<len>\n<len bytes UTF-8>        one chat message
+FILE|<len>|<filename>\n<len bytes>  file data, only on a connection with kind=file
+BYE\n                               close the chat connection
+```
+
+- `<len>` is a byte count, not a character count.
+- File names are base names only and must not contain `|`, `\n`, or `\r`.
+- `recv_header()` returns a list of header fields, `[]` on a clean EOF at a
+  frame boundary, raises `ConnectionError` if the peer closes mid-header, and
+  raises `ValueError` for empty, invalid-UTF-8, or oversized headers.
+- Never assume one `recv()` equals one message, and never decode raw file bytes.
+
+### 3.3 File transfer
+
+- Every transfer uses its own TCP connection and daemon thread, so a large file
+  never blocks chat.
+- Sender: connect, send `HI|...|file`, send `FILE|<size>|<filename>`, then
+  stream the file in 64 KB chunks with `sendall()`.
+- Receiver: read the `FILE` header, write to `downloads/<basename>.part`, and
+  call `os.replace()` only after receiving exactly `<size>` bytes.
+- On any error or early disconnect, delete the `.part` file and report the error.
+- Report progress at 10% milestones (and once at 100%).
+
+## 4. Public API
 
 ### `protocol.py`
-- `recv_exact(sock: socket.socket, num_bytes: int) -> bytes`: Loops on `sock.recv()` until exact `num_bytes` are read; raises `ConnectionError` if socket closes early.
-- `recv_token(sock: socket.socket, delim: bytes = b"|", max_len: int = 1024) -> str`: Reads byte-by-byte until `delim`; raises `ConnectionError` on EOF or `ValueError` if `max_len` exceeded.
-- `encode_hello(name: str, tcp_port: int, status: str) -> bytes`
-- `parse_hello(data: bytes) -> tuple[str, int, str] | None`: Returns `(name, tcp_port, status)` or `None` if invalid.
-- `send_msg(sock: socket.socket, text: str) -> None`
-- `send_bye(sock: socket.socket) -> None`
-- `recv_frame_header(sock: socket.socket) -> tuple[str, dict]`:
-  - Returns `("BYE", {})`
-  - Or `("MSG", {"length": int})` (caller then calls `recv_exact(sock, length).decode("utf-8")`)
-  - Or `("FILE", {"filename": str, "size": int})` (caller then passes `sock` to `filetransfer.receive_file_stream(...)`)
+- `send_frame(sock, header: str, payload: bytes = b"") -> None`
+- `recv_header(sock, max_len: int = MAX_HEADER) -> list`
+- `recv_exact(sock, n: int) -> bytes`
+- `make_hello(name, tcp_port, status) -> bytes`
+- `make_bye(name, tcp_port) -> bytes`
+- `parse_udp(data) -> list | None`
+- Constants: `UDP_PORT`, `BROADCAST_INTERVAL`, `PEER_TIMEOUT`, `MAX_HEADER`,
+  `RECV_CHUNK`, `VALID_STATUSES`.
 
 ### `discovery.py`
-- `class PeerDiscovery`:
-  - `__init__(self, name: str, tcp_port: int, udp_port: int = 9999, bcast_ip: str = "255.255.255.255", on_notify: Callable[[str], None] = print)`
-  - `start() -> None` / `stop() -> None`: Starts/stops daemon broadcaster and listener threads.
-  - `set_status(self, status: str) -> bool`: Validates `"online"` or `"away"`, updates state thread-safely, triggers immediate broadcast.
-  - `get_status(self) -> str`
-  - `get_online_users(self) -> list[dict]`: Thread-safe snapshot sorted by name. Each dict: `{"name": str, "ip": str, "tcp_port": int, "status": str, "last_seen": float}`.
-  - `format_user_list(self) -> str`: Formats `/list` output (e.g., `  1. Minh   (192.168.1.12)  online`).
-  - `resolve_peer(self, target: str) -> dict | None`: Resolves either 1-based index string (`"1"`) or peer name (`"Minh"`) from current online users.
+- `start(bcast_addr: str = "255.255.255.255") -> None`
+- `stop() -> None`
+- `set_status(status: str) -> bool`
+- `get_status() -> str`
+- `get_peers() -> list[state.Peer]` — sorted copies, safe to keep.
+- `find_peer(name_or_number: str) -> state.Peer | None` — accepts a name or a
+  1-based index from `/list`.
 
 ### `filetransfer.py`
-- `send_file_async(target_ip: str, target_port: int, filepath: str, on_progress: Callable[[str, int], None] | None = None, on_notify: Callable[[str], None] = print) -> threading.Thread | None`:
-  - Checks `os.path.isfile(filepath)` BEFORE spawning thread; if missing, calls `on_notify` with an error and returns `None`.
-  - Spawns a daemon thread that opens a TCP connection to `(target_ip, target_port)`, sends `FILE|<filename>|<size>|`, and streams file in `8192`-byte chunks.
-  - Reports progress via `on_progress` / `on_notify` (e.g., every 10% and at 100%).
-- `receive_file_stream(sock: socket.socket, filename: str, filesize: int, download_dir: str = "downloads", on_notify: Callable[[str], None] = print) -> bool`:
-  - Ensures `download_dir` exists; sanitizes `filename` with `os.path.basename`.
-  - Streams exact `filesize` bytes in `8192`-byte chunks directly to disk.
-  - **Error handling:** If socket disconnects early or any exception occurs before `filesize` bytes are written, MUST delete the partial file in `finally`/`except` and notify via `on_notify`.
+- `send_file(peer, path: str) -> None` — validates the file, then starts a
+  daemon sender thread and returns immediately.
+- `receive_file(sock, from_name: str) -> None` — reads the `FILE` header, saves
+  the file, closes the socket, and cleans up on failure.
+- Constants: `CHUNK` (64 KB), `DOWNLOAD_DIR` (`"downloads"`).
+
+## 5. Integration with Part B
+
+- `lanchat.py` calls `discovery.get_peers()`, `discovery.find_peer()`,
+  `discovery.start(bcast)`, `discovery.set_status()`, `discovery.stop()`,
+  `chat.*`, and `filetransfer.send_file()`.
+- `chat.py` owns the TCP acceptor and `_handle_conn()`. It must read the first
+  `HI` frame and route by `kind`:
+  - `kind == "file"` → call `filetransfer.receive_file(sock, name)` and return.
+  - `kind == "chat"` → register the connection and run `_chat_receiver()`.
+- `chat.py` must **not** read the `FILE` header itself; `receive_file()` does.
+- Do not close the socket before calling `receive_file()`; it owns and closes it.
+- Do not set a short socket timeout on file connections. A long transfer may
+  legitimately take much longer than a chat timeout.
+- Chat messages use `protocol.send_frame(sock, f"MSG|{len(data)}", data)` and
+  `recv_header()` + `recv_exact()`.
+
+## 6. Tests
+
+Run the full suite from the repository root:
+
+```bash
+python3 -m unittest discover -v
+```
+
+The test suite covers framing, UDP discovery with real child processes, file
+transfer over sockets, path-traversal rejection, interrupted transfers, and
+progress reporting.
