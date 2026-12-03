@@ -2,7 +2,7 @@
 test_discovery.py - test cho discovery.py (NGUOI A)
 
 Chay:
-    python -m unittest -v test_discovery.py
+    python -m unittest -v tests.test_discovery
     # hoac toan bo
     python -m unittest discover -v
 
@@ -24,11 +24,11 @@ import time
 import unittest
 from unittest import mock
 
-import discovery
-import protocol
-import state
+from lanchat import discovery
+from lanchat import protocol
+from lanchat import state
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class FakeUI:
@@ -302,9 +302,9 @@ import json
 import sys
 import time
 
-import discovery
-import protocol
-import state
+from lanchat import discovery
+from lanchat import protocol
+from lanchat import state
 
 
 class QuietUI:

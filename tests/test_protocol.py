@@ -2,7 +2,7 @@
 test_protocol.py - test cho protocol.py (NGUOI A)
 
 Chay:
-    python -m unittest -v test_protocol.py
+    python -m unittest -v tests.test_protocol
     # hoac
     python -m unittest discover -v
 
@@ -14,7 +14,7 @@ import threading
 import unittest
 from contextlib import contextmanager
 
-import protocol
+from lanchat import protocol
 
 TIMEOUT = 3.0
 

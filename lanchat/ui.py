@@ -44,5 +44,5 @@ def prompt() -> str:
 
 
 def screen():
-    """Dung o lanchat.py:  with ui.screen(): ...vong lap lenh..."""
+    """Dung o lanchat/cli.py:  with ui.screen(): ...vong lap lenh..."""
     return patch_stdout()

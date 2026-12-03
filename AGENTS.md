@@ -2,19 +2,23 @@
 
 Peer-to-peer LAN chat and file-sharing CLI written in Python 3.
 
-## 1. Roles and file ownership
+## 1. Repository layout and ownership
 
 **Part A — core networking**
-- `protocol.py` — wire protocol, TCP framing, safe stream readers.
-- `discovery.py` — UDP presence broadcast, peer table, timeouts, status.
-- `filetransfer.py` — dedicated-connection file send/receive with progress and cleanup.
-- Tests: `test_protocol.py`, `test_discovery.py`, `test_filetransfer.py`.
+- `lanchat/protocol.py` — wire protocol, TCP framing, safe stream readers.
+- `lanchat/discovery.py` — UDP presence broadcast, peer table, timeouts, status.
+- `lanchat/filetransfer.py` — dedicated-connection file send/receive with progress
+  and cleanup.
+- Tests: `tests/test_protocol.py`, `tests/test_discovery.py`,
+  `tests/test_filetransfer.py`.
 
 **Part B — application layer**
-- `ui.py`, `state.py`, `chat.py`, `lanchat.py`.
+- `lanchat/ui.py`, `lanchat/state.py`, `lanchat/chat.py`, `lanchat/cli.py`.
 
 Do not modify Part B files without coordinating with their owner. Part A modules
 must use only the Python standard library.
+
+The entry point is `lanchat/__main__.py`; run the app with `python -m lanchat`.
 
 ## 2. Rules for network code
 
@@ -24,8 +28,8 @@ must use only the Python standard library.
   inside `with state.lock:`.
 - Call `ui` notifications **outside** `state.lock` to avoid holding the lock
   while another thread prints.
-- The canonical wire format is documented at the top of `protocol.py`.
-  If this file and `protocol.py` disagree, `protocol.py` wins.
+- The canonical wire format is documented at the top of
+  `lanchat/protocol.py`. If this file and that module disagree, the module wins.
 
 ## 3. Wire protocol
 
@@ -83,7 +87,7 @@ BYE\n                               close the chat connection
 
 ## 4. Public API
 
-### `protocol.py`
+### `lanchat/protocol.py`
 - `send_frame(sock, header: str, payload: bytes = b"") -> None`
 - `recv_header(sock, max_len: int = MAX_HEADER) -> list`
 - `recv_exact(sock, n: int) -> bytes`
@@ -93,7 +97,7 @@ BYE\n                               close the chat connection
 - Constants: `UDP_PORT`, `BROADCAST_INTERVAL`, `PEER_TIMEOUT`, `MAX_HEADER`,
   `RECV_CHUNK`, `VALID_STATUSES`.
 
-### `discovery.py`
+### `lanchat/discovery.py`
 - `start(bcast_addr: str = "255.255.255.255") -> None`
 - `stop() -> None`
 - `set_status(status: str) -> bool`
@@ -102,7 +106,7 @@ BYE\n                               close the chat connection
 - `find_peer(name_or_number: str) -> state.Peer | None` — accepts a name or a
   1-based index from `/list`.
 
-### `filetransfer.py`
+### `lanchat/filetransfer.py`
 - `send_file(peer, path: str) -> None` — validates the file, then starts a
   daemon sender thread and returns immediately.
 - `receive_file(sock, from_name: str) -> None` — reads the `FILE` header, saves
@@ -111,14 +115,15 @@ BYE\n                               close the chat connection
 
 ## 5. Integration with Part B
 
-- `lanchat.py` calls `discovery.get_peers()`, `discovery.find_peer()`,
+- `lanchat/cli.py` calls `discovery.get_peers()`, `discovery.find_peer()`,
   `discovery.start(bcast)`, `discovery.set_status()`, `discovery.stop()`,
   `chat.*`, and `filetransfer.send_file()`.
-- `chat.py` owns the TCP acceptor and `_handle_conn()`. It must read the first
-  `HI` frame and route by `kind`:
+- `lanchat/chat.py` owns the TCP acceptor and `_handle_conn()`. It must read the
+  first `HI` frame and route by `kind`:
   - `kind == "file"` → call `filetransfer.receive_file(sock, name)` and return.
   - `kind == "chat"` → register the connection and run `_chat_receiver()`.
-- `chat.py` must **not** read the `FILE` header itself; `receive_file()` does.
+- `lanchat/chat.py` must **not** read the `FILE` header itself;
+  `receive_file()` does.
 - Do not close the socket before calling `receive_file()`; it owns and closes it.
 - Do not set a short socket timeout on file connections. A long transfer may
   legitimately take much longer than a chat timeout.

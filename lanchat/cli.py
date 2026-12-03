@@ -1,18 +1,18 @@
 """
-lanchat.py - diem khoi dong (NGUOI B giu, ca hai cung sua phan lenh cua minh)
+lanchat/cli.py - diem khoi dong (NGUOI B giu, ca hai cung sua phan lenh cua minh)
 
 Chay:
-    python lanchat.py --name Quang --port 5001
-    python lanchat.py --name Minh  --port 5002            (cua so thu 2, cung may)
-    python lanchat.py --name Huy   --port 5003 --bcast 127.255.255.255   (khong co mang)
+    python -m lanchat --name Quang --port 5001
+    python -m lanchat --name Minh  --port 5002            (cua so thu 2, cung may)
+    python -m lanchat --name Huy   --port 5003 --bcast 127.255.255.255   (khong co mang)
 """
 import argparse
 
-import chat
-import discovery
-import filetransfer
-import state
-import ui
+from . import chat
+from . import discovery
+from . import filetransfer
+from . import state
+from . import ui
 
 HELP = """Commands:
   /list                     show online users

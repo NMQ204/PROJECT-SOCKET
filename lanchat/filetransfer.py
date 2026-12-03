@@ -1,5 +1,5 @@
 """
-filetransfer.py - NGUOI A
+lanchat/filetransfer.py - NGUOI A
 =========================
 Moi lan gui file = 1 thread rieng + 1 ket noi TCP rieng (khong dung chung ket noi chat),
 nen chat khong bao gio bi chan boi file lon.
@@ -17,9 +17,9 @@ import os
 import socket
 import threading
 
-import protocol
-import state
-import ui
+from . import protocol
+from . import state
+from . import ui
 
 CHUNK = 64 * 1024
 DOWNLOAD_DIR = "downloads"

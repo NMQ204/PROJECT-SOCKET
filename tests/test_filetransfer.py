@@ -2,7 +2,7 @@
 test_filetransfer.py - test cho filetransfer.py (NGUOI A)
 
 Chay:
-    python -m unittest -v test_filetransfer.py
+    python -m unittest -v tests.test_filetransfer
     # hoac toan bo
     python -m unittest discover -v
 
@@ -18,9 +18,9 @@ import time
 import unittest
 from contextlib import contextmanager
 
-import filetransfer
-import protocol
-import state
+from lanchat import filetransfer
+from lanchat import protocol
+from lanchat import state
 
 TIMEOUT = 10.0
 

@@ -1,5 +1,5 @@
 """
-chat.py - NGUOI B
+lanchat/chat.py - NGUOI B
 =================
 TCP acceptor + 1 thread receiver cho moi ket noi.
 
@@ -15,10 +15,10 @@ Tin den:
 import socket
 import threading
 
-import filetransfer
-import protocol
-import state
-import ui
+from . import filetransfer
+from . import protocol
+from . import state
+from . import ui
 
 
 def start_acceptor(port: int) -> None:

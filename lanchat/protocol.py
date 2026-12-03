@@ -1,5 +1,5 @@
 """
-protocol.py - NGUOI A
+lanchat/protocol.py - NGUOI A
 =====================
 Giao thuc (da chot, KHONG tu y doi - neu doi phai bao nguoi kia):
 

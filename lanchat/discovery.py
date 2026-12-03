@@ -1,5 +1,5 @@
 """
-discovery.py - NGUOI A
+lanchat/discovery.py - NGUOI A
 ======================
 2 thread UDP: broadcaster (gui HELLO moi 3 giay) va listener (nhan HELLO/BYE,
 cap nhat state.peers). Peer khong nghe thay qua PEER_TIMEOUT giay bi xoa.
@@ -18,9 +18,9 @@ import threading
 import time
 from dataclasses import replace
 
-import protocol
-import state
-import ui
+from . import protocol
+from . import state
+from . import ui
 
 _bcast_addr = "255.255.255.255"
 _sock = None

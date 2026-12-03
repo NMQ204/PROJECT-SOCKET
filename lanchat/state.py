@@ -26,7 +26,7 @@ class ChatConn:
     unread: list = field(default_factory=list)    # tin chua doc (khi khong phai partner hien tai)
 
 
-# Thong tin cua chinh minh (lanchat.py dien luc khoi dong)
+# Thong tin cua chinh minh (lanchat/cli.py dien luc khoi dong)
 my_name = ""
 my_tcp_port = 0
 my_status = "online"
