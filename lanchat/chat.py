@@ -21,52 +21,188 @@ from . import state
 from . import ui
 
 
-def start_acceptor(port: int) -> None:
-    """Tao socket TCP lang nghe tren port va chay thread acceptor."""
-    # TODO(B): socket(), setsockopt SO_REUSEADDR, bind(("", port)), listen(), thread _acceptor
-    ui.info(f"Listening on TCP port {port}  (TODO: acceptor chua lam)")
+def start_acceptor(port):
+    srv = socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    try:
+        srv.bind(("",port))
+    except OSError:
+        ui.error(f"Port {port} is in use, try another --port")
+        raise SystemExit(1)
+    srv.listen()
+    threading.Thread(target=_acceptor, args=(srv,),daemon=True).start()
+    ui.info(f"Listening on TCP port {port}")
+    
 
 
-def open_chat(peer) -> None:
-    """Lenh /chat. Dung lai ket noi da co (neu peer da ket noi toi minh), neu chua thi connect.
+def open_chat(peer):
+    with state.lock:
+        conn = state.chats.get(peer.name)
+        alive = conn is not None and conn.sock is not None
 
-    Ket noi xong: gui HI|my_name|my_port|chat, chay thread _chat_receiver,
-    dat state.current_partner, in lai cac tin chua doc.
-    Loi ket noi (peer da offline) -> ui.error, KHONG crash.
-    """
-    # TODO(B)
-    ui.error("open_chat: TODO(B)")
+    if not alive:
+        try:
+            sock = socket.create_connection((peer.ip, peer.tcp_port), timeout=5)
+            sock.settimeout(None)
+            protocol.send_frame(sock, f"HI|{state.my_name}|{state.my_tcp_port}|chat")
+        except OSError as e:
+            ui.error(f"Cannot connect to {peer.name} ({peer.ip}:{peer.tcp_port}): {e}")
+            return
+        with state.lock:
+            old = state.chats.get(peer.name)
+            conn = state.ChatConn(peer.name, sock)
+            if old:
+                conn.history, conn.unread = old.history, old.unread
+            state.chats[peer.name] = conn
+        threading.Thread(target=_chat_receiver, args=(peer.name, sock), daemon=True).start()
+        ui.info(f"Connected to {peer.name} ({peer.ip}:{peer.tcp_port})")
 
-
-def send_text(text: str) -> None:
-    """Gui 1 dong cho partner hien tai: MSG|<len byte>."""
-    # TODO(B): neu chua co partner -> ui.error("No chat open, use /chat <name>")
-    ui.error("send_text: TODO(B)")
-
-
-def leave() -> None:
-    """Lenh /leave: gui BYE, dong ket noi voi partner hien tai."""
-    # TODO(B)
-    pass
-
-
-def close_all() -> None:
-    """Goi khi /quit: gui BYE va dong moi ket noi."""
-    # TODO(B)
-    pass
-
-
-def _acceptor(server_sock) -> None:
-    # TODO(B)
-    pass
-
-
-def _handle_conn(sock, addr) -> None:
-    # TODO(B)
-    pass
+    with state.lock:
+        state.current_partner = peer.name
+        conn = state.chats[peer.name]
+        unread = conn.unread
+        conn.unread = []
+    if unread:
+        ui.info(f"Switched to {peer.name} - {len(unread)} unread:")
+        for line in unread:
+            ui.show(line)
+    else:
+        ui.info(f"Now chatting with {peer.name}")
 
 
-def _chat_receiver(name: str, sock) -> None:
-    """Lap: recv_header -> MSG: recv_exact -> hien thi / luu unread; BYE hoac [] -> bao ngat, don dep."""
-    # TODO(B)
-    pass
+def send_text(text):
+    with state.lock:
+        name = state.current_partner
+        conn = state.chats.get(name) if name else None
+        sock = conn.sock if conn else None
+    if sock is None:
+        ui.error("No chat open, use /chat <name>")
+        return
+
+    data = text.encode("utf-8")
+    try:
+        protocol.send_frame(sock, f"MSG|{len(data)}", data)
+    except (OSError, ValueError) as e:
+        ui.error(f"Send failed: {e}")
+        return
+    with state.lock:
+        conn.history.append(f"[{state.my_name}] {text}")
+    ui.show(f"[{state.my_name}] {text}")
+
+
+def leave():
+    with state.lock:
+        name = state.current_partner
+        conn = state.chats.get(name) if name else None
+        sock = conn.sock if conn else None
+        if conn:
+            conn.sock = None            # danh dau: minh tu dong, receiver khong bao "disconnected"
+        state.current_partner = None
+    if name is None:
+        ui.error("No chat open")
+        return
+    if sock is not None:
+        _close_conn(sock)
+    ui.info(f"Left chat with {name}")
+
+
+def close_all():
+    with state.lock:
+        socks = [c.sock for c in state.chats.values() if c.sock is not None]
+        for c in state.chats.values():
+            c.sock = None
+        state.current_partner = None
+    for sock in socks:
+        _close_conn(sock)
+
+
+def _close_conn(sock):
+    """Gui BYE roi dong. shutdown() de thread receiver dang cho recv() thoat ra ngay."""
+    try:
+        protocol.send_frame(sock, "BYE")
+    except OSError:
+        pass
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+
+
+def _acceptor(srv):
+    while state.running:
+        try:
+            sock, addr = srv.accept()
+        except OSError:
+            break
+        threading.Thread(target=_handle_conn, args=(sock, addr), daemon = True).start()
+
+
+def _handle_conn(sock, addr):
+    try:
+        header = protocol.recv_header(sock)
+    except (OSError, ValueError):
+        sock.close()
+        return
+    if len(header) != 4 or header[0] != "HI" or not header[2].isdigit():
+        ui.error(f"Bad first frame from {addr[0]}, closing")
+        sock.close()
+        return
+    _, name, port, kind = header
+
+    if kind == "file":
+        filetransfer.receive_file(sock, name)   # phan cua ban kia
+        return
+    if kind != "chat":
+        sock.close()
+        return
+
+    with state.lock:
+        old = state.chats.get(name)
+        conn = state.ChatConn(name, sock)
+        if old:                                  # giu lai lich su cu neu tung chat
+            conn.history, conn.unread = old.history, old.unread
+        state.chats[name] = conn
+    ui.info(f"{name} connected to you")
+    _chat_receiver(name, sock)
+
+
+def _chat_receiver(name, sock):
+    reason = "connection lost"
+    try:
+        while True:
+            header = protocol.recv_header(sock)
+            if not header:
+                break
+            if header[0] == "BYE":
+                reason = "left the chat"
+                break
+            if header[0] == "MSG" and len(header) == 2 and header[1].isdigit():
+                text = protocol.recv_exact(sock, int(header[1])).decode("utf-8", "replace")
+                line = f"[{name}] {text}"
+                with state.lock:
+                    conn = state.chats[name]
+                    conn.history.append(line)
+                    is_current = (state.current_partner == name)
+                    if not is_current:
+                        conn.unread.append(line)
+                        n = len(conn.unread)
+                if is_current:
+                    ui.show(line)
+                else:
+                    ui.info(f"New message from {name} ({n} unread)")
+            else:
+                ui.error(f"Unknown frame from {name}: {header[0]}")
+                break
+    except (OSError, ValueError, ConnectionError):
+        pass                                     # rot mang giua chung
+    finally:
+        sock.close()
+        with state.lock:
+            c = state.chats.get(name)
+            closed_by_peer = c is not None and c.sock is sock
+            if closed_by_peer:
+                c.sock = None                    # giu lich su, bo socket chet
+                if state.current_partner == name:
+                    state.current_partner = None
+        if closed_by_peer and state.running:
+            ui.info(f"{name} {reason}")

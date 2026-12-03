@@ -11,6 +11,7 @@ import argparse
 from . import chat
 from . import discovery
 from . import filetransfer
+from . import protocol
 from . import state
 from . import ui
 
@@ -78,8 +79,10 @@ def main() -> None:
     ap.add_argument("--bcast", default="255.255.255.255")
     args = ap.parse_args()
 
-    if "|" in args.name:
-        ap.error("name must not contain '|'")
+    try:
+        protocol._validate_name(args.name)
+    except ValueError as e:
+        ap.error(str(e))
 
     state.my_name = args.name
     state.my_tcp_port = args.port
