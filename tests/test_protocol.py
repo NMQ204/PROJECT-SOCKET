@@ -248,10 +248,13 @@ class FramingTests(unittest.TestCase):
             data = text.encode("utf-8")
             with socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT) as client:
                 protocol.send_frame(client, f"MSG|{len(data)}", data)
+
+            # Doi server doc xong truoc khi dong listener; dong som co the
+            # lam accept() trong thread server nem EBADF (test flaky).
+            thread.join(TIMEOUT)
         finally:
             listener.close()
 
-        thread.join(TIMEOUT)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(received.get("header"), ["MSG", str(len(data))])
