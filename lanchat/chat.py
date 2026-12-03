@@ -12,6 +12,7 @@ Tin den:
     - neu name == state.current_partner -> ui.show(f"[{name}] {text}")
     - nguoc lai -> them vao unread, ui.info(f"New message from {name} ({n} unread)")
 """
+import os
 import socket
 import threading
 
@@ -21,17 +22,29 @@ from . import state
 from . import ui
 
 
+_server = None    # socket dang listen, dong trong close_all()
+
+
 def start_acceptor(port):
-    srv = socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+    global _server
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt":
+        # Windows: SO_REUSEADDR cho phep 2 chuong trinh cung bind 1 cong (nguy hiem).
+        # SO_EXCLUSIVEADDRUSE thi nguoc lai: dam bao chi minh giu cong nay.
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        # Linux/macOS: cho bind lai ngay sau /quit, khong bi ket TIME_WAIT.
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        srv.bind(("",port))
+        srv.bind(("", port))
     except OSError:
+        srv.close()
         ui.error(f"Port {port} is in use, try another --port")
         raise SystemExit(1)
     srv.listen()
-    threading.Thread(target=_acceptor, args=(srv,),daemon=True).start()
+    _server = srv
+    threading.Thread(target=_acceptor, args=(srv,), daemon=True).start()
     ui.info(f"Listening on TCP port {port}")
-    
 
 
 def open_chat(peer):
@@ -40,11 +53,14 @@ def open_chat(peer):
         alive = conn is not None and conn.sock is not None
 
     if not alive:
+        sock = None
         try:
             sock = socket.create_connection((peer.ip, peer.tcp_port), timeout=5)
             sock.settimeout(None)
             protocol.send_frame(sock, f"HI|{state.my_name}|{state.my_tcp_port}|chat")
         except OSError as e:
+            if sock is not None:
+                sock.close()                 # ket noi duoc nhung gui HI loi -> khong de ro socket
             ui.error(f"Cannot connect to {peer.name} ({peer.ip}:{peer.tcp_port}): {e}")
             return
         with state.lock:
@@ -113,6 +129,11 @@ def close_all():
         state.current_partner = None
     for sock in socks:
         _close_conn(sock)
+    if _server is not None:
+        try:
+            _server.close()              # accept() trong _acceptor se nem OSError va thoat
+        except OSError:
+            pass
 
 
 def _close_conn(sock):
@@ -134,7 +155,7 @@ def _acceptor(srv):
             sock, addr = srv.accept()
         except OSError:
             break
-        threading.Thread(target=_handle_conn, args=(sock, addr), daemon = True).start()
+        threading.Thread(target=_handle_conn, args=(sock, addr), daemon=True).start()
 
 
 def _handle_conn(sock, addr):
@@ -143,7 +164,7 @@ def _handle_conn(sock, addr):
     except (OSError, ValueError):
         sock.close()
         return
-    if len(header) != 4 or header[0] != "HI" or not header[2].isdigit():
+    if len(header) != 4 or header[0] != "HI" or not protocol._is_valid_port_text(header[2]):
         ui.error(f"Bad first frame from {addr[0]}, closing")
         sock.close()
         return
