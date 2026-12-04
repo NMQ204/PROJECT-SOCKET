@@ -9,13 +9,17 @@ Ben nhan: chat.py doc frame HI, thay kind=file thi goi receive_file(sock, from_n
 
 Quy uoc:
   - Khong nap ca file vao bo nho: gui header bang send_frame(), sau do sendall() tung chunk.
-  - Ben nhan ghi ra "<ten>.part" truoc; du byte moi os.replace() thanh file that.
+  - Ben nhan ghi ra "<ten>.<uuid>.part" truoc; du byte moi os.replace() thanh file that.
+    Ten .part duy nhat cho tung transfer de 2 file cung ten khong tron du lieu.
   - Moi loi giua chung (mat ket noi, file bi doi) deu phai xoa file .part.
   - Filename luon duoc basename() lai de khong ghi ra ngoai downloads/.
 """
 import os
+import posixpath
+import shutil
 import socket
 import threading
+import uuid
 
 from . import protocol
 from . import state
@@ -23,9 +27,19 @@ from . import ui
 
 CHUNK = 64 * 1024
 DOWNLOAD_DIR = "downloads"
+MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024       # 2 GiB, tranh bi chiem day dia
 
 _CONNECT_TIMEOUT = 5.0
+_SEND_TIMEOUT = 60.0                          # giay khong gui duoc byte nao
 _MAX_SIZE_DIGITS = 20
+_MAX_FILENAME_BYTES = 255
+
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+_WINDOWS_INVALID_CHARS = frozenset('<>:"/\\|?*')
 
 
 # --- public API ------------------------------------------------------------
@@ -45,6 +59,18 @@ def send_file(peer, path: str) -> None:
         exists = False
     if not exists:
         ui.error(f"File not found: {path}")
+        return
+
+    try:
+        size = os.path.getsize(path)
+    except (OSError, TypeError, ValueError):
+        ui.error(f"File not found: {path}")
+        return
+    if size > MAX_FILE_SIZE:
+        ui.error(
+            f"File too large: {_human_size(size)} "
+            f"(limit {_human_size(MAX_FILE_SIZE)})"
+        )
         return
 
     try:
@@ -92,8 +118,18 @@ def receive_file(sock, from_name: str) -> None:
             ui.error(f"Cannot create download folder '{DOWNLOAD_DIR}': {exc}")
             return
 
+        try:
+            free = shutil.disk_usage(DOWNLOAD_DIR).free
+        except OSError:
+            free = None
+        if free is not None and size > free:
+            raise OSError(
+                f"not enough free disk space "
+                f"(need {_human_size(size)}, have {_human_size(free)})"
+            )
+
         target_path = os.path.join(DOWNLOAD_DIR, filename)
-        part_path = target_path + ".part"
+        part_path = _make_part_path(target_path)
         label = f"Receiving {filename}"
         next_report = 10
         received = 0
@@ -153,8 +189,9 @@ def _send_worker(peer, path: str, filename: str) -> None:
         sock = socket.create_connection(
             (peer.ip, peer.tcp_port), timeout=_CONNECT_TIMEOUT
         )
-        # Timeout 5s chi de connect; file lon co the gui lau hon.
-        sock.settimeout(None)
+        # Timeout 5s chi de connect. Sau do dung timeout dai de mot peer
+        # ngung doc khong lam thread gui treo vinh vien.
+        sock.settimeout(_SEND_TIMEOUT)
 
         protocol.send_frame(sock, f"HI|{my_name}|{my_tcp_port}|file")
         protocol.send_frame(sock, f"FILE|{size}|{filename}")
@@ -200,26 +237,52 @@ def _parse_size(text: str) -> int:
     if len(text) > _MAX_SIZE_DIGITS:
         raise ValueError("file size is too large")
     size = int(text)
-    if size < 0:
-        raise ValueError("file size must be >= 0")
+    if size > MAX_FILE_SIZE:
+        raise ValueError(
+            f"file size exceeds limit ({MAX_FILE_SIZE} bytes)"
+        )
     return size
 
 
+def _make_part_path(target_path: str) -> str:
+    """Tra ve duong dan .part duy nhat cho tung transfer.
+
+    Neu 2 peer cung gui mot ten file, moi transfer ghi vao mot file tam rieng;
+    os.replace() sau do chi chon ra mot ban hoan chinh, khong tron byte.
+    """
+    return f"{target_path}.{uuid.uuid4().hex}.part"
+
+
 def _safe_basename(filename: str) -> str:
-    """Lay basename, chan path traversal va ky tu pha header."""
+    """Lay basename, chan path traversal va ten nguy hiem tren Windows."""
     if not isinstance(filename, str):
         raise TypeError("filename must be str")
 
     # Treat both '/' and '\\' as path separators so a Windows-style path
-    # cannot escape downloads/ when this code runs on Linux.
-    base = os.path.basename(filename.replace("\\", "/"))
+    # cannot escape downloads/ when this code runs on Linux. Use posixpath
+    # so a drive-looking prefix ("a:b") is not silently reduced to "b"
+    # before the colon/ADS check below.
+    base = posixpath.basename(filename.replace("\\", "/"))
 
     if not base or base in (".", ".."):
         raise ValueError("empty filename")
-    if any(ord(char) < 32 for char in base):
+    if any(ord(char) < 32 or 0x7F <= ord(char) <= 0x9F for char in base):
         raise ValueError("filename contains control characters")
     if "|" in base:
         raise ValueError("filename must not contain '|'")
+    if any(char in _WINDOWS_INVALID_CHARS for char in base):
+        raise ValueError("filename contains characters not allowed on Windows")
+    if base != base.strip():
+        raise ValueError("filename must not start/end with whitespace")
+    if base != base.rstrip(" ."):
+        raise ValueError("filename must not end with a dot or space")
+
+    stem = base.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"'{base}' is a reserved Windows filename")
+
+    if len(base.encode("utf-8")) > _MAX_FILENAME_BYTES:
+        raise ValueError("filename is too long")
 
     return base
 

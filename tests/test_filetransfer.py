@@ -382,6 +382,66 @@ class ReceiveTests(FileTransferTestBase):
             any("before FILE header" in line for line in self.fake_ui.errors())
         )
 
+    def test_concurrent_same_filename_transfers_do_not_mix(self):
+        payloads = [
+            b"A" * (filetransfer.CHUNK * 2 + 1),
+            b"B" * (filetransfer.CHUNK * 3 + 7),
+        ]
+        send_errors = []
+
+        with stream_pair() as (client1, server1), \
+                stream_pair() as (client2, server2):
+            def receive(server):
+                filetransfer.receive_file(server, "Minh")
+
+            receivers = [
+                threading.Thread(target=receive, args=(server,), daemon=True)
+                for server in (server1, server2)
+            ]
+            for thread in receivers:
+                thread.start()
+
+            barrier = threading.Barrier(2)
+
+            def send(client, payload):
+                try:
+                    barrier.wait(timeout=TIMEOUT)
+                    client.sendall(
+                        f"FILE|{len(payload)}|same.bin\n".encode("utf-8")
+                    )
+                    client.sendall(payload)
+                    client.shutdown(socket.SHUT_WR)
+                except BaseException as exc:  # noqa: BLE001 - dua loi ve test
+                    send_errors.append(exc)
+
+            senders = [
+                threading.Thread(
+                    target=send,
+                    args=(client, payload),
+                    daemon=True,
+                )
+                for client, payload in (
+                    (client1, payloads[0]),
+                    (client2, payloads[1]),
+                )
+            ]
+            for thread in senders:
+                thread.start()
+
+            for thread in senders + receivers:
+                thread.join(TIMEOUT)
+            self.assertFalse(
+                any(thread.is_alive() for thread in senders + receivers)
+            )
+
+        self.assertEqual(send_errors, [])
+        self.assertEqual(self.fake_ui.errors(), [])
+        self.assertEqual(self._downloaded_files(), ["same.bin"])
+
+        with open(os.path.join(self.downloads_dir, "same.bin"), "rb") as file_obj:
+            data = file_obj.read()
+        self.assertIn(data, payloads)
+
 
 class HelperTests(FileTransferTestBase):
 
@@ -390,17 +450,36 @@ class HelperTests(FileTransferTestBase):
         self.assertEqual(filetransfer._safe_basename("..\\..\\x.txt"), "x.txt")
         self.assertEqual(filetransfer._safe_basename("normal file.txt"), "normal file.txt")
 
-        for bad in ("", ".", "..", "a|b", "a\nb", "a\rb", "a\x00b"):
+        for bad in (
+            "", ".", "..", "a|b", "a\nb", "a\rb", "a\x00b",
+            "a:b", "a?b", "a*b", "a<b", "a>b", 'a"b',
+            "CON", "nul.txt", "COM1.log", "LPT9", "a.", "a ",
+        ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     filetransfer._safe_basename(bad)
+
+    def test_make_part_path_is_unique(self):
+        target = os.path.join(self.downloads_dir, "same.txt")
+        paths = {filetransfer._make_part_path(target) for _ in range(20)}
+        self.assertEqual(len(paths), 20)
+        for path in paths:
+            self.assertTrue(path.startswith(target), path)
+            self.assertTrue(path.endswith(".part"), path)
 
     def test_parse_size(self):
         self.assertEqual(filetransfer._parse_size("0"), 0)
         self.assertEqual(filetransfer._parse_size("123"), 123)
         self.assertEqual(filetransfer._parse_size("0005"), 5)
+        self.assertEqual(
+            filetransfer._parse_size(str(filetransfer.MAX_FILE_SIZE)),
+            filetransfer.MAX_FILE_SIZE,
+        )
 
-        for bad in ("", "-1", "+1", "1.5", "abc", "１２３", "9" * 21):
+        for bad in (
+            "", "-1", "+1", "1.5", "abc", "１２３", "9" * 21,
+            str(filetransfer.MAX_FILE_SIZE + 1),
+        ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     filetransfer._parse_size(bad)

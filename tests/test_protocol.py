@@ -333,6 +333,51 @@ class UdpHelperTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             protocol.make_bye("Quang|Minh", 5000)
 
+    def test_name_validation_rejects_control_characters(self):
+        bad_names = [
+            "Quang\x1b[2J",
+            "Quang\x00",
+            "Quang\tMinh",
+            "Quang\x7f",
+            "Quang\x9b",
+        ]
+        for name in bad_names:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    protocol.make_hello(name, 5000, "online")
+                raw = f"HELLO|{name}|5000|online".encode("utf-8")
+                self.assertIsNone(protocol.parse_udp(raw))
+
+    def test_name_validation_enforces_utf8_byte_limit(self):
+        too_long = "A" * (protocol.MAX_NAME_BYTES + 1)
+        with self.assertRaises(ValueError):
+            protocol.make_hello(too_long, 5000, "online")
+        self.assertIsNone(
+            protocol.parse_udp(
+                f"HELLO|{too_long}|5000|online".encode("utf-8")
+            )
+        )
+
+        max_name = "A" * protocol.MAX_NAME_BYTES
+        parsed = protocol.parse_udp(
+            protocol.make_hello(max_name, 5000, "online")
+        )
+        self.assertEqual(parsed[1], max_name)
+
+        # The limit is bytes, not characters: 33 x 'é' is 66 UTF-8 bytes.
+        multibyte = "é" * (protocol.MAX_NAME_BYTES // 2 + 1)
+        with self.assertRaises(ValueError):
+            protocol.make_hello(multibyte, 5000, "online")
+
+    def test_is_valid_port_text_is_public(self):
+        for good in ("1", "5000", "65535", "00001"):
+            with self.subTest(good=good):
+                self.assertTrue(protocol.is_valid_port_text(good))
+
+        for bad in ("", "0", "65536", "123456", "abc", "１２３", None, 5000):
+            with self.subTest(bad=bad):
+                self.assertFalse(protocol.is_valid_port_text(bad))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -20,6 +20,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -67,6 +68,7 @@ class DiscoveryUnitTests(unittest.TestCase):
             state.my_name = "Me"
             state.my_tcp_port = 5000
             state.my_status = "online"
+            discovery._known_peers.clear()
 
         discovery._wake_event.clear()
 
@@ -81,6 +83,7 @@ class DiscoveryUnitTests(unittest.TestCase):
             state.my_name = self._old_name
             state.my_tcp_port = self._old_port
             state.my_status = self._old_status
+            discovery._known_peers.clear()
 
     def _add_peer(self, name, tcp_port=5001, status="online", last_seen=0.0,
                   ip="127.0.0.1"):
@@ -256,6 +259,73 @@ class DiscoveryUnitTests(unittest.TestCase):
         for value in ("0", "4", "", "   ", None, 2):
             with self.subTest(value=value):
                 self.assertIsNone(discovery.find_peer(value))
+
+    def test_find_peer_exact_name_beats_numeric_index(self):
+        self._add_peer("2", tcp_port=5010)
+        self._add_peer("an", tcp_port=5001)
+
+        # Sorted list: ["2", "an"]. Old numeric-first lookup would return "an"
+        # for query "2", making the peer named "2" unreachable.
+        self.assertEqual(discovery.find_peer("2").name, "2")
+
+    def test_find_known_peer_survives_timeout_and_is_removed_by_bye(self):
+        discovery._handle_datagram(
+            protocol.make_hello("Minh", 5001, "online"),
+            ("10.0.0.5", 6000),
+        )
+        self.assertEqual(discovery.find_known_peer("minh").tcp_port, 5001)
+
+        discovery._expire_peers(now=time.time() + protocol.PEER_TIMEOUT + 1)
+        self.assertNotIn("Minh", state.peers)
+
+        known = discovery.find_known_peer("MINH")
+        self.assertIsNotNone(known)
+        self.assertEqual((known.ip, known.tcp_port), ("10.0.0.5", 5001))
+
+        discovery._handle_datagram(
+            protocol.make_bye("Minh", 5001),
+            ("10.0.0.5", 6000),
+        )
+        self.assertIsNone(discovery.find_known_peer("Minh"))
+
+    def test_listener_retries_after_transient_oserror(self):
+        class FlakySocket:
+            def __init__(self):
+                self.calls = 0
+
+            def recvfrom(self, _size):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("temporary UDP failure")
+                if self.calls == 2:
+                    return b"HELLO|Minh|5001|online", ("127.0.0.1", 6000)
+                raise socket.timeout()
+
+        fake_sock = FlakySocket()
+        stop_event = threading.Event()
+        handled = threading.Event()
+
+        def handle(_data, _addr):
+            handled.set()
+
+        with mock.patch.object(discovery, "_handle_datagram", side_effect=handle), \
+                mock.patch.object(discovery, "_notify_expired"):
+            thread = threading.Thread(
+                target=discovery._listener,
+                args=(fake_sock, stop_event),
+                daemon=True,
+            )
+            thread.start()
+            self.assertTrue(handled.wait(2.0), "listener died after OSError")
+            stop_event.set()
+            thread.join(2.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertGreaterEqual(fake_sock.calls, 2)
+        self.assertTrue(
+            any("will retry" in line for line in self.fake_ui.errors),
+            self.fake_ui.errors,
+        )
 
     def test_set_status_validates_and_wakes_broadcaster(self):
         discovery._wake_event.clear()

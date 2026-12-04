@@ -27,6 +27,10 @@ _sock = None
 _threads = []
 _started = False
 
+# name -> Peer snapshot of the last HELLO seen, including peers that later
+# timed out. A live chat may still be usable after UDP discovery goes quiet.
+_known_peers = {}
+
 _lifecycle_lock = threading.Lock()
 _send_lock = threading.Lock()
 _stop_event = threading.Event()
@@ -72,6 +76,8 @@ def start(bcast_addr: str = "255.255.255.255") -> None:
         _sock = sock
         _stop_event = threading.Event()
         _wake_event = threading.Event()
+        with state.lock:
+            _known_peers.clear()
         _threads = [
             threading.Thread(
                 target=_broadcaster,
@@ -169,6 +175,12 @@ def find_peer(name_or_number: str):
 
     peers = get_peers()
 
+    # Exact name wins, so a peer literally named "2" is still reachable.
+    needle = query.lower()
+    for peer in peers:
+        if peer.name.lower() == needle:
+            return peer
+
     if query.isascii() and query.isdigit():
         try:
             index = int(query)
@@ -178,11 +190,33 @@ def find_peer(name_or_number: str):
             return peers[index - 1]
         return None
 
-    needle = query.lower()
-    for peer in peers:
-        if peer.name.lower() == needle:
-            return peer
     return None
+
+
+def find_known_peer(name: str):
+    """Tra ve Peer da thay gan nhat, ke ca peer da qua han UDP.
+
+    Dung cho /send khi chat TCP van song nhung goi HELLO da bi mat. Tra ve
+    ban sao de caller khong doc object dang duoc listener cap nhat.
+    """
+    if not isinstance(name, str):
+        return None
+
+    query = name.strip()
+    if not query:
+        return None
+
+    with state.lock:
+        peer = _known_peers.get(query)
+        if peer is None:
+            needle = query.lower()
+            for candidate in _known_peers.values():
+                if candidate.name.lower() == needle:
+                    peer = candidate
+                    break
+        if peer is None:
+            return None
+        return replace(peer)
 
 
 # --- socket / thread helpers ----------------------------------------------
@@ -239,7 +273,14 @@ def _broadcaster(sock, bcast_addr, stop_event, wake_event) -> None:
 
 
 def _listener(sock, stop_event) -> None:
-    """Nhan datagram, cap nhat peer list, va don peer qua han moi ~1 giay."""
+    """Nhan datagram, cap nhat peer list, va don peer qua han moi ~1 giay.
+
+    Mot loi UDP tam thoi (vi du ICMP port unreachable tren Windows) khong
+    duoc lam listener chet; chi stop_event moi dung duoc vong lap.
+    """
+    error_reported = False
+    retry_delay = 0.1
+
     while not stop_event.is_set():
         try:
             data, addr = sock.recvfrom(_RECV_SIZE)
@@ -247,11 +288,18 @@ def _listener(sock, stop_event) -> None:
             _notify_expired()
             continue
         except OSError as exc:
-            # Socket bi dong boi stop() (im lang) hoac loi mang khong the phuc hoi.
-            if not stop_event.is_set():
-                ui.error(f"UDP listener stopped: {exc}")
-            break
+            if stop_event.is_set():
+                break
+            if not error_reported:
+                ui.error(f"UDP listener error (will retry): {exc}")
+                error_reported = True
+            if stop_event.wait(retry_delay):
+                break
+            retry_delay = min(1.0, retry_delay * 2)
+            continue
 
+        error_reported = False
+        retry_delay = 0.1
         _handle_datagram(data, addr)
         _notify_expired()
 
@@ -322,23 +370,35 @@ def _upsert_peer(name, ip, tcp_port, status, now):
                 last_seen=now,
             )
             state.peers[name] = peer
-            return replace(peer), True
+            snapshot = replace(peer)
+            _known_peers[name] = snapshot
+            return snapshot, True
 
         peer.ip = ip
         peer.tcp_port = tcp_port
         peer.status = status
         peer.last_seen = now
-        return replace(peer), False
+        snapshot = replace(peer)
+        _known_peers[name] = snapshot
+        return snapshot, False
 
 
 def _remove_peer(name, tcp_port):
     """Xoa peer neu dung ca ten va tcp_port. Tra ve ban sao hoac None."""
     with state.lock:
         peer = state.peers.get(name)
-        if peer is None or peer.tcp_port != tcp_port:
-            return None
-        del state.peers[name]
-        return replace(peer)
+        removed = None
+        if peer is not None and peer.tcp_port == tcp_port:
+            del state.peers[name]
+            removed = replace(peer)
+
+        # BYE la tin hieu chu dong roi di; khong giu endpoint de /send
+        # co tinh gui vao mot peer da tat. Van xu ly BYE den tre sau timeout.
+        known = _known_peers.get(name)
+        if known is not None and known.tcp_port == tcp_port:
+            _known_peers.pop(name, None)
+
+        return removed
 
 
 def _expire_peers(now=None) -> list:

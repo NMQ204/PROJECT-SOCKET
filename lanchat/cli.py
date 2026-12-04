@@ -50,19 +50,35 @@ def handle(line: str) -> bool:
             ui.error(f"No online user '{arg}'. Use /list")
         else:
             chat.open_chat(peer)
-    elif cmd == "/send" and arg:                           # A
-        with state.lock:
-            partner = state.current_partner
-        peer = discovery.find_peer(partner) if partner else None
-        if peer is None:
-            ui.error("Open a chat first with /chat <name>")
+    elif cmd == "/send":                                   # A
+        if not arg:
+            ui.error("Usage: /send <file>")
         else:
-            filetransfer.send_file(peer, arg.strip('"'))
+            with state.lock:
+                partner = state.current_partner
+            if partner is None:
+                ui.error("Open a chat first with /chat <name>")
+            else:
+                # Prefer the live peer table; fall back to the last HELLO
+                # endpoint when UDP went quiet but the TCP chat is still up.
+                peer = discovery.find_peer(partner)
+                if peer is None:
+                    peer = discovery.find_known_peer(partner)
+                if peer is None:
+                    ui.error(
+                        f"'{partner}' is no longer online. "
+                        "Wait for HELLO or reopen the chat."
+                    )
+                else:
+                    filetransfer.send_file(peer, arg.strip('"'))
     elif cmd == "/leave":                                  # B
         chat.leave()
-    elif cmd == "/status" and arg in ("online", "away"):   # A
-        discovery.set_status(arg)
-        ui.info(f"Status set to {arg}")
+    elif cmd == "/status":                                 # A
+        if arg in ("online", "away"):
+            discovery.set_status(arg)
+            ui.info(f"Status set to {arg}")
+        else:
+            ui.error("Usage: /status online|away")
     elif cmd == "/help":
         ui.show(HELP)
     elif cmd == "/quit":
@@ -72,36 +88,48 @@ def handle(line: str) -> bool:
     return True
 
 
+def _port_type(value: str) -> int:
+    """argparse type: chi chap nhan cong 1..65535."""
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid port: {value!r}") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be in range 1..65535")
+    return port
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
-    ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--port", type=_port_type, default=5000)
     ap.add_argument("--bcast", default="255.255.255.255")
     args = ap.parse_args()
 
     try:
-        protocol._validate_name(args.name)
-    except ValueError as e:
+        protocol.validate_name(args.name)
+    except (TypeError, ValueError) as e:
         ap.error(str(e))
 
     state.my_name = args.name
     state.my_tcp_port = args.port
 
     with ui.screen():
-        chat.start_acceptor(args.port)
-        discovery.start(args.bcast)
-        ui.info("Type /help for commands")
-        while True:
-            try:
-                line = ui.prompt()
-            except (KeyboardInterrupt, EOFError):
-                break
-            if not handle(line):
-                break
-
-        state.running = False
-        chat.close_all()
-        discovery.stop()
+        try:
+            chat.start_acceptor(args.port)
+            discovery.start(args.bcast)
+            ui.info("Type /help for commands")
+            while True:
+                try:
+                    line = ui.prompt()
+                except (KeyboardInterrupt, EOFError):
+                    break
+                if not handle(line):
+                    break
+        finally:
+            state.running = False
+            chat.close_all()
+            discovery.stop()
     print("[*] Bye!")
 
 

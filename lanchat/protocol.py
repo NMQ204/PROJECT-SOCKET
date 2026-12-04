@@ -20,13 +20,15 @@ Quy uoc:
   - recv_header() tra [] khi peer dong dung ranh gioi frame; raise ConnectionError
     neu peer dong giua header. Header dai qua MAX_HEADER -> ValueError.
   - recv_exact() lap recv() cho du so byte; thieu byte -> ConnectionError.
-  - Ten/file name khong duoc chua "|" hay newline.
+  - Ten khong duoc chua "|", newline, control character; toi da 64 byte UTF-8.
+    File name khong duoc chua "|" hay newline.
 """
 
 UDP_PORT = 9999
 BROADCAST_INTERVAL = 3      # giay
 PEER_TIMEOUT = 10           # giay
 MAX_HEADER = 1024           # byte, chong header rac/qua dai
+MAX_NAME_BYTES = 64         # byte UTF-8, gioi han ten peer
 RECV_CHUNK = 64 * 1024      # byte, kich thuoc moi lan recv trong recv_exact
 
 VALID_STATUSES = ("online", "away")
@@ -130,7 +132,8 @@ def recv_exact(sock, n: int) -> bytes:
 
 # --- UDP helpers -----------------------------------------------------------
 
-def _validate_name(name: str) -> None:
+def validate_name(name: str) -> None:
+    """Validate a peer name before it is put on the wire or shown in the UI."""
     if not isinstance(name, str):
         raise TypeError("name must be str")
     if not name:
@@ -139,6 +142,22 @@ def _validate_name(name: str) -> None:
         raise ValueError("name must not start/end with whitespace")
     if any(ch in name for ch in ("|", "\n", "\r")):
         raise ValueError("name must not contain '|' or newline characters")
+    # Reject C0/C1 controls, including ESC, so a peer cannot inject terminal
+    # escape sequences into another user's console via its name.
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in name):
+        raise ValueError("name must not contain control characters")
+    try:
+        encoded = name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("name must be valid UTF-8") from exc
+    if len(encoded) > MAX_NAME_BYTES:
+        raise ValueError(
+            f"name too long (>{MAX_NAME_BYTES} bytes UTF-8)"
+        )
+
+
+# Backward-compatible private alias while Part B migrates to validate_name().
+_validate_name = validate_name
 
 
 def _validate_port(tcp_port: int) -> None:
@@ -155,26 +174,32 @@ def _validate_status(status: str) -> None:
         raise ValueError("status must be 'online' or 'away'")
 
 
-def _is_valid_port_text(value: str) -> bool:
+def is_valid_port_text(value: str) -> bool:
     """Chi chap nhan chu so ASCII, tranh int('１２３') cua Python.
 
     Gioi han 5 ky tu truoc khi goi int() de mot datagram rac co port dai
     hang nghin chu so khong lam crash listener.
     """
+    if not isinstance(value, str):
+        return False
     if not value.isascii() or not value.isdigit() or len(value) > 5:
         return False
     return 1 <= int(value) <= 65535
 
 
+# Backward-compatible private alias while Part B migrates to is_valid_port_text().
+_is_valid_port_text = is_valid_port_text
+
+
 def make_hello(name: str, tcp_port: int, status: str) -> bytes:
-    _validate_name(name)
+    validate_name(name)
     _validate_port(tcp_port)
     _validate_status(status)
     return f"HELLO|{name}|{tcp_port}|{status}".encode("utf-8")
 
 
 def make_bye(name: str, tcp_port: int) -> bytes:
-    _validate_name(name)
+    validate_name(name)
     _validate_port(tcp_port)
     return f"BYE|{name}|{tcp_port}".encode("utf-8")
 
@@ -200,10 +225,10 @@ def parse_udp(data: bytes):
         if len(parts) != 4:
             return None
         _, name, port_text, status = parts
-        if not _is_valid_port_text(port_text):
+        if not is_valid_port_text(port_text):
             return None
         try:
-            _validate_name(name)
+            validate_name(name)
             _validate_status(status)
         except (TypeError, ValueError):
             return None
@@ -213,10 +238,10 @@ def parse_udp(data: bytes):
         if len(parts) != 3:
             return None
         _, name, port_text = parts
-        if not _is_valid_port_text(port_text):
+        if not is_valid_port_text(port_text):
             return None
         try:
-            _validate_name(name)
+            validate_name(name)
         except (TypeError, ValueError):
             return None
         return parts
