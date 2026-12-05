@@ -1,36 +1,122 @@
 # LAN Chat
 
-Chat P2P trên LAN: UDP broadcast để tìm nhau, TCP để chat và gửi file.
+Chat P2P trên mạng LAN, chạy trong console: UDP broadcast để các máy tự tìm
+thấy nhau, TCP để chat và gửi file. Không cần server trung gian.
 
-## Trạng thái
+## Tính năng
 
-- **Part A (core networking)** — hoàn thành: `lanchat/protocol.py`,
-  `lanchat/discovery.py`, `lanchat/filetransfer.py` và test đi kèm.
-- **Part B (application layer)** — đang hoàn thiện: `lanchat/ui.py`,
-  `lanchat/state.py`, `lanchat/chat.py`, `lanchat/cli.py`.
-- Giao thức chuẩn được ghi ở đầu `lanchat/protocol.py`. Nếu tài liệu khác
-  mâu thuẫn, file đó là nguồn chính.
+- **Tìm nhau tự động:** mỗi máy broadcast `HELLO` qua UDP cổng 9999 mỗi 3 giây.
+  Máy im lặng quá 10 giây bị coi là offline; khi thoát, máy gửi `BYE`.
+- **Chat 1-1 qua TCP:** gõ tin trong lúc vẫn nhận tin, dòng đang gõ không bị vỡ
+  (dùng `prompt_toolkit`).
+- **Tin chưa đọc:** tin từ người khác (không phải người đang chat) được giữ lại,
+  báo `New message from <tên> (n unread)`; mở `/chat` với người đó sẽ hiện lại.
+- **Gửi file:** mỗi file đi trên một kết nối TCP riêng nên vẫn chat được trong
+  lúc gửi; có báo tiến độ theo %. File nhận được lưu vào `downloads/`.
+- **Xử lý lỗi:** mất kết nối giữa chừng thì xoá file `.part` dở dang; lệnh sai,
+  file không tồn tại hay người không online đều chỉ báo lỗi, không làm chương
+  trình dừng.
+- **Trạng thái:** `online` hoặc `away`, hiện cho các máy khác qua `/list`.
+
+## Cài đặt
+
+Cần Python 3 và thư viện `prompt_toolkit`:
+
+```bash
+pip install -r requirements.txt
+```
+
+## Cách chạy
+
+```bash
+python -m lanchat --name <tên> --port <cổng TCP>
+```
+
+Trên Windows có thể dùng `py` thay cho `python`, ví dụ
+`py -m lanchat --name Quang --port 5001`.
+
+| Tham số | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `--name` | (bắt buộc) | Tên hiển thị, không chứa `\|`, tối đa 64 byte UTF-8 |
+| `--port` | `5000` | Cổng TCP để nhận chat và file |
+| `--bcast` | `255.255.255.255` | Địa chỉ broadcast cho UDP discovery |
+
+Nếu cổng đang bị chương trình khác dùng, app báo `Port ... is in use` và thoát;
+chọn `--port` khác.
+
+### Thử trên 1 máy
+
+Mở 2–3 cửa sổ terminal, mỗi cửa sổ một tên và một cổng khác nhau:
+
+```bash
+python -m lanchat --name Quang --port 5001
+python -m lanchat --name Duy   --port 5002
+```
+
+Nếu máy không kết nối mạng, thêm `--bcast 127.255.255.255` vào mọi cửa sổ.
+
+### Chạy trên 2 máy
+
+1. Hai máy vào **cùng một mạng** Wi-Fi hoặc hotspot điện thoại. Wi-Fi trường
+   thường chặn broadcast giữa các máy, nên dùng hotspot nếu `/list` không thấy
+   nhau.
+2. Trên Windows, đặt mạng là **Private**. Lần đầu chạy, Firewall hỏi thì chọn
+   **Allow** cho Python (cả Private network).
+3. Mỗi máy chạy một lệnh, cổng có thể giống nhau vì khác máy:
+
+   ```bash
+   python -m lanchat --name Quang --port 5001
+   python -m lanchat --name Duy   --port 5001
+   ```
+
+4. Sau vài giây, `/list` trên mỗi máy sẽ thấy máy kia kèm IP thật.
+
+## Lệnh
+
+| Lệnh | Việc |
+| --- | --- |
+| `/list` | Danh sách người đang online (tên, IP:cổng, trạng thái) |
+| `/chat <tên\|số>` | Mở chat với một người, theo tên hoặc số thứ tự trong `/list` |
+| *(gõ chữ bất kỳ)* | Gửi tin nhắn cho người đang chat |
+| `/send <đường dẫn file>` | Gửi file cho người đang chat |
+| `/leave` | Đóng cuộc chat hiện tại |
+| `/status online\|away` | Đổi trạng thái |
+| `/help` | Xem danh sách lệnh |
+| `/quit` | Thoát (gửi `BYE` cho các máy khác) |
+
+## Giao thức
+
+Bản đầy đủ nằm ở đầu `lanchat/protocol.py`; nếu tài liệu khác mâu thuẫn thì
+file đó là nguồn chính.
+
+```text
+UDP, cổng 9999 (mỗi datagram là 1 thông điệp UTF-8):
+    HELLO|<name>|<tcp_port>|<status>      gửi mỗi 3 giây
+    BYE|<name>|<tcp_port>                 gửi 1 lần khi /quit
+
+TCP (mỗi frame = 1 dòng header kết thúc bằng \n, sau đó đúng <len> byte):
+    HI|<name>|<tcp_port>|<kind>\n         frame đầu tiên của mọi kết nối; kind = chat | file
+    MSG|<len>\n<len byte UTF-8>           1 tin chat (len là số byte)
+    FILE|<len>|<filename>\n<len byte>     chỉ trên kết nối kind = file
+    BYE\n                                 đóng chat
+```
+
+TCP là dòng byte, không giữ ranh giới tin nhắn, nên bên nhận đọc header tới
+`\n` rồi đọc đúng `<len>` byte (`recv_header` + `recv_exact`), không giả định
+một lần `recv()` là một tin.
 
 ## Cấu trúc
 
 ```text
-lanchat/        code chạy chính (Part A + Part B)
-tests/          unit test và integration test
-docs/           đề bài, kế hoạch, code tham khảo của thầy
-```
-
-Chi tiết:
-
-```text
 lanchat/
-├── __main__.py
-├── cli.py
-├── protocol.py
-├── discovery.py
-├── filetransfer.py
-├── chat.py
-├── state.py
-└── ui.py
+├── __main__.py       điểm vào: python -m lanchat
+├── cli.py            tham số dòng lệnh và bảng lệnh
+├── protocol.py       giao thức, đóng/mở frame TCP, thông điệp UDP
+├── discovery.py      UDP broadcast, bảng peer, timeout, trạng thái
+├── filetransfer.py   gửi/nhận file trên kết nối riêng, tiến độ, dọn file .part
+├── chat.py           TCP acceptor, nhận tin, /chat, tin chưa đọc, /leave
+├── state.py          dữ liệu dùng chung + lock
+└── ui.py             in an toàn từ nhiều thread (prompt_toolkit)
 
 tests/
 ├── test_protocol.py
@@ -38,52 +124,29 @@ tests/
 └── test_filetransfer.py
 
 docs/
-├── assignment/
-│   ├── Kế hoạch project LAN Chat (2 người).docx
-│   └── LAN_Chat_Socket_Project.docx
-└── reference/
-    ├── chat_redraw.cpp
-    ├── option_a_prompt_toolkit.py
-    ├── option_b_manual_redraw.py
-    └── udp_broadcast_demo.py
+├── assignment/       đề bài và kế hoạch
+└── reference/        code tham khảo của thầy
 ```
-
-## Cài và chạy
-
-```bash
-pip install -r requirements.txt
-python -m lanchat --name Quang --port 5001
-```
-
-Thử nhiều instance trên 1 máy: mở thêm cửa sổ, đổi `--name` và `--port`.
-Không có mạng: thêm `--bcast 127.255.255.255`.
-Trên Windows, lần đầu chạy Firewall sẽ hỏi thì chọn **Allow** (cả Private network).
 
 ## Chạy test
 
 ```bash
-python3 -m unittest discover -v
+pip install -r requirements.txt
+python -m unittest discover -v
 ```
 
-Test sẽ chạy toàn bộ `tests/test_protocol.py`, `tests/test_discovery.py`,
-`tests/test_filetransfer.py`, gồm cả integration test dùng process/socket thật.
+62 test, gồm cả integration test dùng process và socket thật: framing TCP,
+discovery qua UDP, gửi file, chặn tên file chứa đường dẫn, mất kết nối giữa
+chừng và báo tiến độ.
 
-## Ai làm file nào
+## Phân công
 
-| File | Người | Việc | Trạng thái |
-| --- | --- | --- | --- |
-| `lanchat/protocol.py` | A | `send_frame`, `recv_header`, `recv_exact`, UDP helpers | Xong |
-| `lanchat/discovery.py` | A | UDP broadcaster/listener, timeout 10 s, `/list`, `/status` | Xong |
-| `lanchat/filetransfer.py` | A | Gửi/nhận file, tiến độ %, xoá file dở khi lỗi | Xong |
-| `lanchat/chat.py` | B | TCP acceptor, receiver, `/chat`, gửi tin, tin chưa đọc, `/leave` | Đang làm |
-| `lanchat/ui.py` | B | In an toàn từ nhiều thread (prompt_toolkit) | Đã chạy được |
-| `lanchat/state.py` | B | Dữ liệu dùng chung + `lock` | Xong |
-| `lanchat/cli.py` | chung | Tham số + bảng lệnh | Đã có khung |
+| Phần | File | Người |
+| --- | --- | --- |
+| A, core networking | `protocol.py`, `discovery.py`, `filetransfer.py` và test | Thành viên A |
+| B, application layer | `chat.py`, `ui.py`, `state.py`, `cli.py` | Thành viên B |
 
-Phần B còn `TODO(B)` trong `lanchat/chat.py` và phần làm đẹp tiến độ trong
-`lanchat/ui.py`.
-
-## Quy tắc
+## Quy tắc khi sửa code
 
 - In ra màn hình từ thread mạng: chỉ dùng `ui.show / ui.info / ui.error /
   ui.progress`, không `print`.
