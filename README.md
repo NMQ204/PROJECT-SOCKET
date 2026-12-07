@@ -6,7 +6,7 @@ thấy nhau, TCP để chat và gửi file. Không cần server trung gian.
 ## Tính năng
 
 - **Tìm nhau tự động:** mỗi máy broadcast `HELLO` qua UDP cổng 9999 mỗi 3 giây.
-  Máy im lặng quá 10 giây bị coi là offline; khi thoát, máy gửi `BYE`.
+  Máy im lặng quá 15 giây bị coi là offline; khi thoát, máy gửi `BYE`.
 - **Chat 1-1 qua TCP:** gõ tin trong lúc vẫn nhận tin, dòng đang gõ không bị vỡ
   (dùng `prompt_toolkit`).
 - **Tin chưa đọc:** tin từ người khác (không phải người đang chat) được giữ lại,
