@@ -26,7 +26,7 @@ Quy uoc:
 
 UDP_PORT = 9999
 BROADCAST_INTERVAL = 3      # giay
-PEER_TIMEOUT = 15           # giay; chiu duoc mat 3 HELLO lien tiep (khoang trong 12 giay)
+PEER_TIMEOUT = 10           # giay
 MAX_HEADER = 1024           # byte, chong header rac/qua dai
 MAX_NAME_BYTES = 64         # byte UTF-8, gioi han ten peer
 RECV_CHUNK = 64 * 1024      # byte, kich thuoc moi lan recv trong recv_exact

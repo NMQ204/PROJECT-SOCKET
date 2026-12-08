@@ -12,7 +12,7 @@ Gom 2 phan:
      kiem tra tu tim thay nhau, BYE va timeout.
 
 Integration dung timing ngan (BROADCAST_INTERVAL/PEER_TIMEOUT duoc patch
-trong process con) de test nhanh; logic timeout mac dinh 15 giay duoc test
+trong process con) de test nhanh; logic timeout mac dinh 10 giay duoc test
 rieng o phan unit.
 """
 import json
@@ -139,12 +139,12 @@ class DiscoveryUnitTests(unittest.TestCase):
         self._add_peer("Old", last_seen=100.0)
         self._add_peer("Fresh", tcp_port=5002, last_seen=105.0)
 
-        expired = discovery._expire_peers(now=114.999)
+        expired = discovery._expire_peers(now=109.999)
         self.assertEqual(expired, [])
         self.assertIn("Old", state.peers)
 
-        # Dung 15 giay cung bi xoa (>= PEER_TIMEOUT).
-        expired = discovery._expire_peers(now=115.0)
+        # Dung 10 giay cung bi xoa (>= PEER_TIMEOUT).
+        expired = discovery._expire_peers(now=110.0)
         self.assertEqual([p.name for p in expired], ["Old"])
         self.assertNotIn("Old", state.peers)
         self.assertIn("Fresh", state.peers)
