@@ -9,12 +9,18 @@ va chu dang go duoc ve lai tu dong. B co the doi sang option b (tu ve lai) neu c
 mien la giu nguyen ten ham show/progress/prompt.
 """
 import threading
+from typing import Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.patch_stdout import patch_stdout
 
 _screen_lock = threading.Lock()
-_session = PromptSession()
+
+# Tao PromptSession LUC CAN (lan dau goi prompt()), khong tao luc import.
+# Tren Windows, PromptSession() doi phai co console that; neu tao ngay luc
+# import thi chi can `import lanchat.discovery` (vi du khi chay test, hoac
+# stdout bi chuyen huong) la crash voi NoConsoleScreenBufferError.
+_session: Optional[PromptSession[str]] = None
 
 
 def show(text: str) -> None:
@@ -40,6 +46,9 @@ def progress(label: str, percent: int) -> None:
 
 def prompt() -> str:
     """Doc 1 dong nguoi dung go. Phai duoc goi BEN TRONG `with patch_stdout():`."""
+    global _session
+    if _session is None:
+        _session = PromptSession()
     return _session.prompt("> ")
 
 

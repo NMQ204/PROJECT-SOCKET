@@ -7,6 +7,7 @@ Chay:
     python -m lanchat --name Huy   --port 5003 --bcast 127.255.255.255   (khong co mang)
 """
 import argparse
+from typing import Optional
 
 from . import chat
 from . import discovery
@@ -44,7 +45,10 @@ def handle(line: str) -> bool:
             ui.info("No one online yet")
         for i, p in enumerate(peers, 1):
             ui.show(f"  {i}. {p.name:<10} ({p.ip}:{p.tcp_port})  {p.status}")
-    elif cmd == "/chat" and arg:                           # B
+    elif cmd == "/chat":                                   # B
+        if not arg:
+            ui.error("Usage: /chat <name|number>")
+            return True
         peer = discovery.find_peer(arg)
         if peer is None:
             ui.error(f"No online user '{arg}'. Use /list")
@@ -59,9 +63,12 @@ def handle(line: str) -> bool:
             if partner is None:
                 ui.error("Open a chat first with /chat <name>")
             else:
-                # Prefer the live peer table; fall back to the last HELLO
-                # endpoint when UDP went quiet but the TCP chat is still up.
-                peer = discovery.find_peer(partner)
+                # Tim theo DUNG TEN, khong dung find_peer(): find_peer("3") co the
+                # tra ve nguoi thu 3 trong /list neu partner ten "3" vua offline
+                # -> gui nham file cho nguoi khac.
+                # Uu tien bang peer dang song; neu UDP im lang nhung chat TCP
+                # van con thi dung endpoint cua HELLO gan nhat.
+                peer = _peer_by_name(partner)
                 if peer is None:
                     peer = discovery.find_known_peer(partner)
                 if peer is None:
@@ -86,6 +93,14 @@ def handle(line: str) -> bool:
     else:
         ui.error("Unknown command or missing argument. Type /help")
     return True
+
+
+def _peer_by_name(name: str) -> Optional[state.Peer]:
+    """Peer dang online co ten dung bang `name` (khong hieu so thu tu nhu find_peer)."""
+    for peer in discovery.get_peers():
+        if peer.name == name:
+            return peer
+    return None
 
 
 def _port_type(value: str) -> int:

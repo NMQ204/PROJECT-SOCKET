@@ -23,6 +23,7 @@ Quy uoc:
   - Ten khong duoc chua "|", newline, control character; toi da 64 byte UTF-8.
     File name khong duoc chua "|" hay newline.
 """
+from typing import Optional
 
 UDP_PORT = 9999
 BROADCAST_INTERVAL = 3      # giay
@@ -62,7 +63,7 @@ def send_frame(sock, header: str, payload: bytes = b"") -> None:
     sock.sendall(header_bytes + b"\n" + payload_bytes)
 
 
-def recv_header(sock, max_len: int = MAX_HEADER) -> list:
+def recv_header(sock, max_len: int = MAX_HEADER) -> list[str]:
     """Doc tung byte cho toi '\\n', tra ve header da tach theo '|'.
 
     "MSG|12" -> ["MSG", "12"]
@@ -204,7 +205,7 @@ def make_bye(name: str, tcp_port: int) -> bytes:
     return f"BYE|{name}|{tcp_port}".encode("utf-8")
 
 
-def parse_udp(data: bytes):
+def parse_udp(data: bytes) -> Optional[list[str]]:
     """Tra ve list cac truong, hoac None neu goi hong (bo qua goi hong, khong crash).
 
     HELLO hop le -> ["HELLO", name, tcp_port, status]

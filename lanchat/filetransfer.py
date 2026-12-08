@@ -31,6 +31,7 @@ MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024       # 2 GiB, tranh bi chiem day dia
 
 _CONNECT_TIMEOUT = 5.0
 _SEND_TIMEOUT = 60.0                          # giay khong gui duoc byte nao
+_RECV_TIMEOUT = 60.0                          # giay khong nhan duoc byte nao (vd rot Wi-Fi)
 _MAX_SIZE_DIGITS = 20
 _MAX_FILENAME_BYTES = 255
 
@@ -97,6 +98,10 @@ def receive_file(sock, from_name: str) -> None:
     """
     part_path = None
     try:
+        # Neu ben gui mat mang dot ngot (khong co FIN/RST), recv() se cho mai
+        # mai va file .part khong bao gio bi xoa. Timeout dai de van chiu duoc
+        # mang cham, nhung khong treo vinh vien.
+        sock.settimeout(_RECV_TIMEOUT)
         header = protocol.recv_header(sock)
         if not header:
             ui.error(

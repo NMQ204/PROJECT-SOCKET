@@ -17,19 +17,20 @@ import socket
 import threading
 import time
 from dataclasses import replace
+from typing import Optional
 
 from . import protocol
 from . import state
 from . import ui
 
 _bcast_addr = "255.255.255.255"
-_sock = None
-_threads = []
+_sock: Optional[socket.socket] = None
+_threads: list[threading.Thread] = []
 _started = False
 
 # name -> Peer snapshot of the last HELLO seen, including peers that later
 # timed out. A live chat may still be usable after UDP discovery goes quiet.
-_known_peers = {}
+_known_peers: dict[str, state.Peer] = {}
 
 _lifecycle_lock = threading.Lock()
 _send_lock = threading.Lock()
@@ -152,7 +153,7 @@ def get_status() -> str:
         return state.my_status
 
 
-def get_peers() -> list:
+def get_peers() -> list[state.Peer]:
     """Snapshot danh sach peer sap theo ten.
 
     Tra ve ban sao state.Peer de code goi khong doc phai object dang duoc
@@ -164,7 +165,7 @@ def get_peers() -> list:
     return peers
 
 
-def find_peer(name_or_number: str):
+def find_peer(name_or_number: str) -> Optional[state.Peer]:
     """'/chat Minh' hoac '/chat 2' -> state.Peer, hoac None neu khong co."""
     if not isinstance(name_or_number, str):
         return None
@@ -193,7 +194,7 @@ def find_peer(name_or_number: str):
     return None
 
 
-def find_known_peer(name: str):
+def find_known_peer(name: str) -> Optional[state.Peer]:
     """Tra ve Peer da thay gan nhat, ke ca peer da qua han UDP.
 
     Dung cho /send khi chat TCP van song nhung goi HELLO da bi mat. Tra ve
@@ -227,9 +228,9 @@ def _open_socket():
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
-        if hasattr(socket, "SO_REUSEPORT"):
+        if hasattr(socket, "SO_REUSEPORT"):        # Linux/macOS; Windows khong co
             try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_REUSEPORT"), 1)
             except (AttributeError, OSError):
                 pass
 
@@ -401,7 +402,7 @@ def _remove_peer(name, tcp_port):
         return removed
 
 
-def _expire_peers(now=None) -> list:
+def _expire_peers(now=None) -> list[state.Peer]:
     """Xoa peer im lang >= PEER_TIMEOUT giay, tra ve danh sach ban sao da xoa."""
     if now is None:
         now = time.time()

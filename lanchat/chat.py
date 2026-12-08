@@ -24,6 +24,46 @@ from . import ui
 
 _server = None    # socket dang listen, dong trong close_all()
 
+MAX_MSG_BYTES = 64 * 1024   # 1 tin chat toi da 64 KB; chong peer gui MSG|<so khong lo> lam day RAM
+_HI_TIMEOUT = 10.0          # giay cho frame HI dau tien; ket noi im lang qua lau thi dong
+
+
+def _clean(text):
+    """Thay ky tu dieu khien (ESC, \\r, ...) bang '?' truoc khi in.
+
+    Khong co buoc nay, peer co the gui chuoi escape ANSI de xoa man hinh /
+    gia mao dong thong bao tren terminal cua minh.
+    """
+    return "".join(
+        "?" if (ord(ch) < 32 and ch != "\t") or 0x7F <= ord(ch) <= 0x9F else ch
+        for ch in text
+    )
+
+
+def _parse_msg_len(text):
+    """'12' -> 12. Tra ve None neu khong phai so ASCII hop le hoac qua MAX_MSG_BYTES."""
+    if not text.isascii() or not text.isdigit() or len(text) > 10:
+        return None
+    n = int(text)
+    return n if n <= MAX_MSG_BYTES else None
+
+
+def _enable_keepalive(sock):
+    """Bat TCP keepalive de phat hien partner mat mang dot ngot (rut day, tat Wi-Fi).
+
+    Neu khong co, ket noi chat "chet" ma khong co FIN/RST se treo recv() mai mai.
+    """
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):            # Windows
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10_000, 3_000))
+        else:                                                # Linux / macOS
+            for opt, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 3)):
+                if hasattr(socket, opt):
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
+    except (OSError, ValueError):
+        pass
+
 
 def start_acceptor(port):
     global _server
@@ -57,6 +97,7 @@ def open_chat(peer):
         try:
             sock = socket.create_connection((peer.ip, peer.tcp_port), timeout=5)
             sock.settimeout(None)
+            _enable_keepalive(sock)
             protocol.send_frame(sock, f"HI|{state.my_name}|{state.my_tcp_port}|chat")
         except OSError as e:
             if sock is not None:
@@ -90,11 +131,14 @@ def send_text(text):
         name = state.current_partner
         conn = state.chats.get(name) if name else None
         sock = conn.sock if conn else None
-    if sock is None:
+    if conn is None or sock is None:
         ui.error("No chat open, use /chat <name>")
         return
 
     data = text.encode("utf-8")
+    if len(data) > MAX_MSG_BYTES:
+        ui.error(f"Message too long ({len(data)} bytes, max {MAX_MSG_BYTES})")
+        return
     try:
         protocol.send_frame(sock, f"MSG|{len(data)}", data)
     except (OSError, ValueError) as e:
@@ -160,15 +204,24 @@ def _acceptor(srv):
 
 def _handle_conn(sock, addr):
     try:
+        # Ket noi chi connect ma khong gui gi se giu thread nay mai -> dat timeout cho HI.
+        sock.settimeout(_HI_TIMEOUT)
         header = protocol.recv_header(sock)
+        sock.settimeout(None)       # file transfer tu dat timeout rieng; chat thi cho vo han
     except (OSError, ValueError):
         sock.close()
         return
-    if len(header) != 4 or header[0] != "HI" or not protocol._is_valid_port_text(header[2]):
+    if len(header) != 4 or header[0] != "HI" or not protocol.is_valid_port_text(header[2]):
         ui.error(f"Bad first frame from {addr[0]}, closing")
         sock.close()
         return
-    _, name, port, kind = header
+    _, name, _port, kind = header
+    try:
+        protocol.validate_name(name)    # chan ten rong / co ky tu dieu khien
+    except (TypeError, ValueError):
+        ui.error(f"Bad peer name from {addr[0]}, closing")
+        sock.close()
+        return
 
     if kind == "file":
         filetransfer.receive_file(sock, name)   # phan cua ban kia
@@ -177,6 +230,7 @@ def _handle_conn(sock, addr):
         sock.close()
         return
 
+    _enable_keepalive(sock)
     with state.lock:
         old = state.chats.get(name)
         conn = state.ChatConn(name, sock)
@@ -197,9 +251,14 @@ def _chat_receiver(name, sock):
             if header[0] == "BYE":
                 reason = "left the chat"
                 break
-            if header[0] == "MSG" and len(header) == 2 and header[1].isdigit():
-                text = protocol.recv_exact(sock, int(header[1])).decode("utf-8", "replace")
+            if header[0] == "MSG" and len(header) == 2:
+                length = _parse_msg_len(header[1])
+                if length is None:
+                    ui.error(f"Bad message size from {name}: {_clean(header[1])[:20]}")
+                    break
+                text = _clean(protocol.recv_exact(sock, length).decode("utf-8", "replace"))
                 line = f"[{name}] {text}"
+                n = 0
                 with state.lock:
                     conn = state.chats[name]
                     conn.history.append(line)
@@ -212,7 +271,7 @@ def _chat_receiver(name, sock):
                 else:
                     ui.info(f"New message from {name} ({n} unread)")
             else:
-                ui.error(f"Unknown frame from {name}: {header[0]}")
+                ui.error(f"Unknown frame from {name}: {_clean(header[0])[:20]}")
                 break
     except (OSError, ValueError, ConnectionError):
         pass                                     # rot mang giua chung
@@ -220,8 +279,9 @@ def _chat_receiver(name, sock):
         sock.close()
         with state.lock:
             c = state.chats.get(name)
-            closed_by_peer = c is not None and c.sock is sock
-            if closed_by_peer:
+            closed_by_peer = False
+            if c is not None and c.sock is sock:
+                closed_by_peer = True
                 c.sock = None                    # giu lich su, bo socket chet
                 if state.current_partner == name:
                     state.current_partner = None

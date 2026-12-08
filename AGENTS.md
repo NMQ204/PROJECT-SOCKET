@@ -89,11 +89,11 @@ BYE\n                               close the chat connection
 
 ### `lanchat/protocol.py`
 - `send_frame(sock, header: str, payload: bytes = b"") -> None`
-- `recv_header(sock, max_len: int = MAX_HEADER) -> list`
+- `recv_header(sock, max_len: int = MAX_HEADER) -> list[str]`
 - `recv_exact(sock, n: int) -> bytes`
 - `make_hello(name, tcp_port, status) -> bytes`
 - `make_bye(name, tcp_port) -> bytes`
-- `parse_udp(data) -> list | None`
+- `parse_udp(data) -> list[str] | None`
 - Constants: `UDP_PORT`, `BROADCAST_INTERVAL`, `PEER_TIMEOUT`, `MAX_HEADER`,
   `RECV_CHUNK`, `VALID_STATUSES`.
 
@@ -128,7 +128,8 @@ BYE\n                               close the chat connection
 - Do not set a short socket timeout on file connections. A long transfer may
   legitimately take much longer than a chat timeout.
 - Chat messages use `protocol.send_frame(sock, f"MSG|{len(data)}", data)` and
-  `recv_header()` + `recv_exact()`.
+  `recv_header()` + `recv_exact()`. A message is at most `chat.MAX_MSG_BYTES`
+  (64 KB); larger `MSG` frames are rejected and the connection is closed.
 
 ## 6. Tests
 
