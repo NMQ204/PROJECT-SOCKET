@@ -24,6 +24,19 @@ from . import ui
 
 _server = None    # socket dang listen, dong trong close_all()
 
+# Ket noi dang NHAN file: socket -> thread dang chay receive_file.
+# Khi /quit, close_all() dong cac socket nay va doi thread xoa file .part,
+# vi thread daemon se bi giet ngay khi chuong trinh thoat (khong kip don dep).
+_file_conns = {}
+_file_lock = threading.Lock()
+_FILE_CLEANUP_WAIT = 3.0    # giay toi da doi moi thread nhan file don dep
+
+# Tat ca socket chat dang mo voi tung peer (bao ve bang state.lock).
+# Neu 2 ben go /chat nhau gan nhu cung luc thi moi ben mo 1 ket noi -> co 2
+# ket noi giua 2 nguoi, state.chats chi giu 1. /leave va /quit phai dong HET,
+# neu khong ket noi thu hai van song va ben kia van gui tin toi duoc.
+_chat_socks = {}            # ten peer -> set socket
+
 MAX_MSG_BYTES = 64 * 1024   # 1 tin chat toi da 64 KB; chong peer gui MSG|<so khong lo> lam day RAM
 _HI_TIMEOUT = 10.0          # giay cho frame HI dau tien; ket noi im lang qua lau thi dong
 
@@ -110,6 +123,7 @@ def open_chat(peer):
             if old:
                 conn.history, conn.unread = old.history, old.unread
             state.chats[peer.name] = conn
+            _chat_socks.setdefault(peer.name, set()).add(sock)
         threading.Thread(target=_chat_receiver, args=(peer.name, sock), daemon=True).start()
         ui.info(f"Connected to {peer.name} ({peer.ip}:{peer.tcp_port})")
 
@@ -153,21 +167,26 @@ def leave():
     with state.lock:
         name = state.current_partner
         conn = state.chats.get(name) if name else None
-        sock = conn.sock if conn else None
+        socks = set(_chat_socks.pop(name, ())) if name else set()
         if conn:
+            if conn.sock is not None:
+                socks.add(conn.sock)
             conn.sock = None            # danh dau: minh tu dong, receiver khong bao "disconnected"
         state.current_partner = None
     if name is None:
         ui.error("No chat open")
         return
-    if sock is not None:
+    for sock in socks:                  # dong ca ket noi thu hai (neu 2 ben tung /chat cung luc)
         _close_conn(sock)
     ui.info(f"Left chat with {name}")
 
 
 def close_all():
     with state.lock:
-        socks = [c.sock for c in state.chats.values() if c.sock is not None]
+        socks = {c.sock for c in state.chats.values() if c.sock is not None}
+        for group in _chat_socks.values():
+            socks.update(group)
+        _chat_socks.clear()
         for c in state.chats.values():
             c.sock = None
         state.current_partner = None
@@ -178,6 +197,18 @@ def close_all():
             _server.close()              # accept() trong _acceptor se nem OSError va thoat
         except OSError:
             pass
+
+    # Dang nhan file ma /quit: shutdown() lam recv() trong receive_file loi ngay,
+    # receive_file bao loi va tu xoa file .part; join() de cho no lam xong.
+    with _file_lock:
+        receiving = list(_file_conns.items())
+    for sock, _thread in receiving:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    for _sock, thread in receiving:
+        thread.join(timeout=_FILE_CLEANUP_WAIT)
 
 
 def _close_conn(sock):
@@ -224,7 +255,13 @@ def _handle_conn(sock, addr):
         return
 
     if kind == "file":
-        filetransfer.receive_file(sock, name)   # phan cua ban kia
+        with _file_lock:
+            _file_conns[sock] = threading.current_thread()
+        try:
+            filetransfer.receive_file(sock, name)   # phan cua ban kia
+        finally:
+            with _file_lock:
+                _file_conns.pop(sock, None)
         return
     if kind != "chat":
         sock.close()
@@ -237,6 +274,7 @@ def _handle_conn(sock, addr):
         if old:                                  # giu lai lich su cu neu tung chat
             conn.history, conn.unread = old.history, old.unread
         state.chats[name] = conn
+        _chat_socks.setdefault(name, set()).add(sock)
     ui.info(f"{name} connected to you")
     _chat_receiver(name, sock)
 
@@ -278,6 +316,11 @@ def _chat_receiver(name, sock):
     finally:
         sock.close()
         with state.lock:
+            group = _chat_socks.get(name)
+            if group is not None:
+                group.discard(sock)
+                if not group:
+                    del _chat_socks[name]
             c = state.chats.get(name)
             closed_by_peer = False
             if c is not None and c.sock is sock:
